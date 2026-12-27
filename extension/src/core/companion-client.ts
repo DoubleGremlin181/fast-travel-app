@@ -338,3 +338,28 @@ export async function openFile(
     throw new CompanionError(code, errBody?.message ?? `HTTP ${res.status}`, errBody);
   }
 }
+
+/**
+ * Choose which index the companion searches with: one of the available
+ * indexer ids from ping, or "" to let the companion pick.
+ *
+ * @throws CompanionError  "indexer_unavailable" when that index is not usable.
+ */
+export async function setPreferredIndexer(port: number, token: string, id: string): Promise<void> {
+  await requireTrusted(port, token);
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl(port)}/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ preferredIndexer: id }),
+    });
+  } catch (e) {
+    throw new CompanionError("network", (e as Error).message);
+  }
+  if (!res.ok) {
+    const errBody = await parseErrorBody(res);
+    const code: ErrorCode = errBody?.error ?? (res.status === 401 ? "unauthorized" : "internal");
+    throw new CompanionError(code, errBody?.message ?? `HTTP ${res.status}`, errBody);
+  }
+}

@@ -51,9 +51,9 @@ func NewMemIndexer(items []protocol.FileResult, caps protocol.Capabilities) *Mem
 	}
 }
 
-func (m *MemIndexer) ID() string                      { return m.IDVal }
-func (m *MemIndexer) Name() string                    { return m.NameVal }
-func (m *MemIndexer) Available() bool                 { return m.AvailableVal }
+func (m *MemIndexer) ID() string                          { return m.IDVal }
+func (m *MemIndexer) Name() string                        { return m.NameVal }
+func (m *MemIndexer) Available() bool                     { return m.AvailableVal }
 func (m *MemIndexer) Capabilities() protocol.Capabilities { return m.Caps }
 
 // Query returns a copy of all Items. It performs no filtering so the pipeline's

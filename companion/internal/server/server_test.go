@@ -58,6 +58,13 @@ type env struct {
 	search  *fakeSearch
 	opener  *fakeOpener
 	stopped chan string
+
+	preferred string
+
+	latest    string
+	checkErr  error
+	checks    int
+	installed []string
 }
 
 func newEnv(t *testing.T) *env {
@@ -69,11 +76,21 @@ func newEnv(t *testing.T) *env {
 	e := &env{pm: pm, search: &fakeSearch{}, opener: &fakeOpener{}, stopped: make(chan string, 2)}
 	e.h = server.New(server.Deps{
 		Registry: e.search, Pairing: pm, Opener: e.opener,
-		Name: "fast-travel-companion", Version: "test", OS: "linux",
+		Name: "fast-travel-companion", Version: "1.0.0", OS: "linux",
 		Port: 7333, SetupKey: setupKey,
 		Autostart: func() bool { return true },
-		Stop:      func() { e.stopped <- "stop" },
-		Uninstall: func() { e.stopped <- "uninstall" },
+		Preferred: func() string { return e.preferred },
+		SetPreferred: func(id string) bool {
+			if id != "" && id != "plocate" {
+				return false
+			}
+			e.preferred = id
+			return true
+		},
+		CheckUpdate:   func(context.Context) (string, error) { e.checks++; return e.latest, e.checkErr },
+		InstallUpdate: func(_ context.Context, v string) error { e.installed = append(e.installed, v); return nil },
+		Stop:          func() { e.stopped <- "stop" },
+		Uninstall:     func() { e.stopped <- "uninstall" },
 	}).Handler()
 	return e
 }
@@ -471,5 +488,89 @@ func TestOpen_OnlyRecentSearchResults_AndNeverRunsPrograms(t *testing.T) {
 	e.opener.err = errors.New("no handler")
 	if rec := open(doc, false); rec.Code != 500 {
 		t.Errorf("opener failure: %d", rec.Code)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Config
+// ---------------------------------------------------------------------------
+
+func TestConfig_ChoosingTheIndexNeedsAuthAndAnAvailableBackend(t *testing.T) {
+	e := newEnv(t)
+	token := e.pairAs(t, ext)
+	auth := []reqOpt{origin(ext), bearer(token)}
+
+	if rec := e.do("POST", "/v1/config", protocol.ConfigRequest{PreferredIndexer: "plocate"}); rec.Code != 401 {
+		t.Errorf("unauthenticated: %d", rec.Code)
+	}
+	if rec := e.do("POST", "/v1/config", protocol.ConfigRequest{PreferredIndexer: "everything"}, auth...); rec.Code != 400 || errCode(t, rec) != protocol.ErrIndexerUnavailable {
+		t.Errorf("unavailable backend: %d %s", rec.Code, rec.Body)
+	}
+	if rec := e.do("POST", "/v1/config", protocol.ConfigRequest{PreferredIndexer: "plocate"}, auth...); rec.Code != 200 || e.preferred != "plocate" {
+		t.Errorf("available backend: %d preferred=%q", rec.Code, e.preferred)
+	}
+	var p protocol.PingResponse
+	_ = json.Unmarshal(e.do("GET", "/v1/ping", nil).Body.Bytes(), &p)
+	if p.PreferredIndexer != "plocate" {
+		t.Errorf("ping.preferredIndexer=%q", p.PreferredIndexer)
+	}
+	if rec := e.do("POST", "/v1/config", protocol.ConfigRequest{PreferredIndexer: ""}, auth...); rec.Code != 200 || e.preferred != "" {
+		t.Errorf("back to automatic: %d preferred=%q", rec.Code, e.preferred)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Updates
+// ---------------------------------------------------------------------------
+
+func TestSetup_UpdateIsUserInitiatedKeyedAndTwoStep(t *testing.T) {
+	e := newEnv(t)
+	post := func(path, k string) *httptest.ResponseRecorder {
+		return e.do("POST", path, "k="+k, func(r *http.Request) { r.Header.Set("Content-Type", "application/x-www-form-urlencoded") })
+	}
+
+	// Merely viewing the setup page never contacts the release server.
+	e.do("GET", "/setup?k="+setupKey, nil)
+	if e.checks != 0 {
+		t.Fatal("the setup page checked for updates by itself")
+	}
+	for _, path := range []string{"/setup/check-update", "/setup/update"} {
+		if rec := post(path, "wrong"); rec.Code != 403 {
+			t.Errorf("%s without the key: %d", path, rec.Code)
+		}
+	}
+	if e.checks != 0 || len(e.installed) != 0 {
+		t.Fatal("keyless update requests had an effect")
+	}
+
+	// Installing before a check found something does nothing.
+	post("/setup/update", setupKey)
+	if len(e.installed) != 0 {
+		t.Fatal("installed without a prior check")
+	}
+
+	// Up to date: nothing is offered.
+	e.latest = "1.0.0"
+	if rec := post("/setup/check-update", setupKey); rec.Code != 303 || !strings.Contains(rec.Header().Get("Location"), "latest+version") {
+		t.Errorf("up-to-date check: %d %s", rec.Code, rec.Header().Get("Location"))
+	}
+	if strings.Contains(e.do("GET", "/setup?k="+setupKey, nil).Body.String(), "Install version") {
+		t.Error("an install button is shown although nothing newer exists")
+	}
+
+	// A newer version: offered, then installed on the second click.
+	e.latest = "1.2.0"
+	post("/setup/check-update", setupKey)
+	if !strings.Contains(e.do("GET", "/setup?k="+setupKey, nil).Body.String(), "Install version 1.2.0") {
+		t.Error("the newer version is not offered")
+	}
+	if rec := post("/setup/update", setupKey); rec.Code != 200 || len(e.installed) != 1 || e.installed[0] != "1.2.0" {
+		t.Errorf("install: %d installed=%v", rec.Code, e.installed)
+	}
+
+	// A failed check says so and offers nothing.
+	e.checkErr = errors.New("offline")
+	if rec := post("/setup/check-update", setupKey); !strings.Contains(rec.Header().Get("Location"), "Could+not+check") {
+		t.Errorf("failed check notice: %s", rec.Header().Get("Location"))
 	}
 }

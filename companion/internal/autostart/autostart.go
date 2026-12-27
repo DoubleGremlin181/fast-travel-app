@@ -238,3 +238,17 @@ func hidden(name string, args ...string) *exec.Cmd {
 	proc.Hide(cmd)
 	return cmd
 }
+
+// systemEntryPath is the machine-wide autostart entry a distribution package
+// installs. When it exists, the package owns login startup.
+const systemEntryPath = "/etc/xdg/autostart/" + desktopFilename
+
+// ManagedBySystem reports whether a package already starts the companion at
+// login for every user, in which case no per-user entry should be written.
+func ManagedBySystem() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	_, err := os.Stat(systemEntryPath)
+	return err == nil
+}

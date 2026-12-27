@@ -16,6 +16,7 @@ import { buildTriggerMap } from "../../core/parser.js";
 import type { FastTravelConfig } from "../../core/types.js";
 import type { PingResponse } from "../../core/companion-types.js";
 import type { DiscoverResult } from "../../core/companion-client.js";
+import { newestCompanionVersion, isCompanionOutdated } from "../../core/companion-update.js";
 import {
   regexAvailable,
   contentAvailable,
@@ -181,7 +182,9 @@ export async function renderLocalSearch(main: HTMLElement): Promise<void> {
 
     // 4. Capability-gated defaults (only when connected)
     if (status === "connected" && discoverResult !== null) {
-      contentArea.appendChild(buildDefaultsCard(discoverResult.ping, prefs));
+      contentArea.appendChild(
+        buildDefaultsCard(discoverResult.ping, prefs, discoverResult.port, () => void loadAndRender(true)),
+      );
     }
     schedulePoll();
   }
@@ -258,9 +261,20 @@ function buildStatusCard(
         "p",
         { class: "form-hint", style: "margin-top:6px;" },
         `Companion ${result.ping.version}${indexer ? ` · searching with ${indexer}` : " · no file index found on this computer"}. ` +
-          "To disconnect this browser, stop or remove the companion, run it again and use its setup page.",
+          "To disconnect this browser, run the companion again and use its setup page.",
       ),
     );
+    // Filled in if a newer companion has been published (checked at most daily).
+    const updateHint = el("p", { class: "form-hint ls-update-hint", role: "status", style: "margin-top:6px;" });
+    body.appendChild(updateHint);
+    const current = result.ping.version;
+    void newestCompanionVersion().then((latest) => {
+      if (isCompanionOutdated(current, latest)) {
+        updateHint.textContent =
+          `Companion ${latest} is available. Run the companion again (or use its tray icon) ` +
+          "to open its setup page, then choose Check for updates.";
+      }
+    });
   } else if (status === "companionTooOld") {
     body.appendChild(el("p", { class: "form-hint", style: "margin-top:8px;" }, "Update the companion:"));
     body.appendChild(buildInstallGuide(os));
@@ -457,9 +471,51 @@ function buildEnableCard(
 
 function buildDefaultsCard(
   ping: PingResponse,
-  prefs: { queryMode: "simple" | "wildcard" | "regex"; filters: { content?: boolean } },
+  prefs: { queryMode: "simple" | "wildcard" | "regex"; filters: { content?: boolean }; token?: string },
+  port: number,
+  onIndexChanged: () => void,
 ): HTMLElement {
   const body = el("div", { class: "card-body" });
+
+  // ── Search index selector ──────────────────────────────────────────────────
+  // Only worth showing when there is a choice to make.
+  const usable = ping.indexers.filter((i) => i.available);
+  if (usable.length > 1 && prefs.token) {
+    const token = prefs.token;
+    const row = el("div", { class: "form-row" });
+    row.appendChild(el("label", { class: "form-label", for: "ls-indexer" }, "Search index"));
+    const select = el("select", { id: "ls-indexer" });
+    const auto = activeIndexerName(ping);
+    const chosen = ping.preferredIndexer ?? "";
+    const autoOpt = el("option", { value: "" }, chosen === "" && auto ? `Automatic (${auto})` : "Automatic");
+    if (chosen === "") autoOpt.selected = true;
+    select.appendChild(autoOpt);
+    for (const idx of usable) {
+      const opt = el("option", { value: idx.id }, idx.name);
+      if (idx.id === chosen) opt.selected = true;
+      select.appendChild(opt);
+    }
+    select.addEventListener("change", () => {
+      select.disabled = true;
+      companionClient
+        .setPreferredIndexer(port, token, select.value)
+        .then(onIndexChanged)
+        .catch((err: unknown) => {
+          showSnackbar({ message: `Could not change the index: ${(err as Error).message}` });
+          select.value = chosen;
+          select.disabled = false;
+        });
+    });
+    row.appendChild(select);
+    row.appendChild(
+      el(
+        "div",
+        { class: "form-hint" },
+        "Which file index on this computer answers searches. They differ in what they cover and how fast they are.",
+      ),
+    );
+    body.appendChild(row);
+  }
 
   // ── Query mode selector ────────────────────────────────────────────────────
   const modeRow = el("div", { class: "form-row" });

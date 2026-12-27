@@ -134,7 +134,7 @@ function validateIndexerInfo(idx, path, errors) {
 }
 
 // --- PingResponse validator ---
-const PING_KEYS = new Set(["name", "version", "protocolVersion", "os", "paired", "pairingOpen", "defaultIndexer", "indexers", "proof"]);
+const PING_KEYS = new Set(["name", "version", "protocolVersion", "os", "paired", "pairingOpen", "defaultIndexer", "indexers", "proof", "preferredIndexer"]);
 
 function validatePingResponse(ping, path, errors) {
   if (!isObject(ping)) { errors.push(`${path}: must be an object`); return; }

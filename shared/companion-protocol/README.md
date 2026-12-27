@@ -34,6 +34,7 @@ The daemon listens on `127.0.0.1` at default port **7333**.  If that port is bus
 | `POST /v1/pair` | extension Origin + pairing code | `PairRequest` | `PairResponse` or `ErrorResponse` |
 | `POST /v1/search` | Bearer token | `SearchRequest` | `SearchResponse` or `ErrorResponse` |
 | `POST /v1/open` | Bearer token | `OpenRequest` | `OpenResponse` or `ErrorResponse` |
+| `POST /v1/config` | Bearer token | `{"preferredIndexer": "<id>" \| ""}` | `{"ok": true}` or `ErrorResponse` |
 
 `GET /setup` and `POST /setup/*` serve the companion's own setup page and are
 not part of the client contract.
@@ -77,6 +78,13 @@ that cannot produce the proof must not be sent the token.
 `POST /v1/open` accepts only an absolute, non-network path that the companion
 returned from a recent search. Files that would execute when opened are
 revealed in the file manager instead, as if `reveal` were true.
+
+### Choosing the index
+
+`POST /v1/config` sets which available indexer serves searches; `""` returns
+to automatic selection. An id that is not currently available is refused with
+`indexer_unavailable`. `PingResponse.preferredIndexer` reports the choice
+(absent when automatic); `defaultIndexer` is the one actually in use.
 
 ### Protocol version
 

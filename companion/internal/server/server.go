@@ -61,8 +61,18 @@ type Deps struct {
 	// directory, so the page's pairing code and controls are reachable by the
 	// user who runs the companion and nobody else.
 	SetupKey string
+	// Preferred returns the user's chosen backend ("" = automatic), and
+	// SetPreferred changes it, reporting false for an unavailable one.
+	// Optional: without them the choice cannot be changed from a client.
+	Preferred    func() string
+	SetPreferred func(id string) bool
 	// Autostart reports whether the companion starts at login. Optional.
 	Autostart func() bool
+	// CheckUpdate asks the release list for the newest version; InstallUpdate
+	// downloads, verifies and installs it, then restarts the companion. Both
+	// run only when the user clicks them on the setup page. Optional.
+	CheckUpdate   func(ctx context.Context) (latest string, err error)
+	InstallUpdate func(ctx context.Context, version string) error
 	// Stop shuts the companion down; Uninstall also removes its autostart
 	// entry and settings. Optional: the buttons are hidden when nil.
 	Stop      func()
@@ -78,6 +88,10 @@ type Server struct {
 	recentMu    sync.Mutex
 	recent      map[string]struct{}
 	recentOrder []string
+
+	// available is the newer version found by the last update check, if any.
+	updateMu  sync.Mutex
+	available string
 }
 
 // New creates a Server with the given dependencies.
@@ -97,9 +111,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/pair", s.handlePair)
 	mux.HandleFunc("POST /v1/search", s.handleSearch)
 	mux.HandleFunc("POST /v1/open", s.handleOpen)
+	mux.HandleFunc("POST /v1/config", s.handleConfig)
 	mux.HandleFunc("GET /setup", s.handleSetup)
 	mux.HandleFunc("POST /setup/revoke", s.handleSetupRevoke)
 	mux.HandleFunc("POST /setup/stop", s.handleSetupStop)
+	mux.HandleFunc("POST /setup/check-update", s.handleSetupCheckUpdate)
+	mux.HandleFunc("POST /setup/update", s.handleSetupUpdate)
 	mux.HandleFunc("POST /setup/uninstall", s.handleSetupUninstall)
 	return s.guard(mux)
 }

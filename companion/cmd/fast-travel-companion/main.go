@@ -23,11 +23,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -35,8 +37,11 @@ import (
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/config"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/index"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/pairing"
+	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/proc"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/protocol"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/server"
+	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/tray"
+	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/update"
 )
 
 // version is set via -ldflags at build time; falls back to "dev".
@@ -49,8 +54,10 @@ func main() {
 		showVersion = flag.Bool("version", false, "print the version and exit")
 		background  = flag.Bool("background", false, "start without opening the setup page (used by the login autostart entry)")
 		noAutostart = flag.Bool("no-autostart", false, "do not register the companion to start at login")
+		noTray      = flag.Bool("no-tray", false, "do not show a tray icon")
 		stop        = flag.Bool("stop", false, "stop the running companion")
 		uninstall   = flag.Bool("uninstall", false, "stop the companion, remove it from login startup and delete its settings")
+		doUpdate    = flag.Bool("update", false, "download and install the newest version, then restart")
 	)
 	flag.Parse()
 
@@ -67,6 +74,8 @@ func main() {
 
 	running, alive := findRunning(configDir)
 	switch {
+	case *doUpdate:
+		os.Exit(updateFromCLI(running, alive))
 	case *stop:
 		if alive {
 			postSetup(running, "stop")
@@ -102,7 +111,7 @@ func main() {
 	cfg = cfg.WithDefaults()
 
 	ensureUTF8Locale()
-	reg := index.Detect(index.ExecRunner{}, cfg.PreferredIndexer)
+	reg := index.NewLive(index.ExecRunner{}, cfg.PreferredIndexer)
 
 	pm, err := pairing.New(configDir)
 	if err != nil {
@@ -150,8 +159,40 @@ func main() {
 		OS:        protocolOS(runtime.GOOS),
 		Port:      port,
 		SetupKey:  setupKey,
-		Autostart: autostart.IsInstalled,
-		Stop:      shutdown,
+		Preferred: reg.Preferred,
+		SetPreferred: func(id string) bool {
+			if !reg.SetPreferred(id) {
+				return false
+			}
+			// Remember the choice for the next start.
+			saved, _ := config.Load(configDir)
+			saved.PreferredIndexer = id
+			if err := config.Save(configDir, saved); err != nil {
+				log.Printf("warn: could not save the index choice: %v", err)
+			}
+			return true
+		},
+		Autostart: func() bool { return autostart.IsInstalled() || autostart.ManagedBySystem() },
+		CheckUpdate: func(ctx context.Context) (string, error) {
+			return update.Latest(ctx, update.SourceFromEnv())
+		},
+		InstallUpdate: func(ctx context.Context, v string) error {
+			exe, err := update.ExePath()
+			if err != nil {
+				return err
+			}
+			if err := writable(exe); err != nil {
+				return err
+			}
+			if err := update.Install(ctx, update.SourceFromEnv(), v, runtime.GOOS, runtime.GOARCH, exe); err != nil {
+				return err
+			}
+			log.Printf("updated to %s; restarting", v)
+			restartWith.Store(&exe)
+			go shutdown()
+			return nil
+		},
+		Stop: shutdown,
 		Uninstall: func() {
 			// Remove first: once shutdown returns, main exits and would take
 			// this goroutine with it.
@@ -160,7 +201,7 @@ func main() {
 		},
 	}).Handler()
 
-	if !*noAutostart {
+	if !*noAutostart && !autostart.ManagedBySystem() {
 		if selfPath, err := os.Executable(); err != nil {
 			log.Printf("warn: could not determine executable path; not registering for login startup")
 		} else if err := autostart.Install(selfPath); err != nil {
@@ -172,6 +213,19 @@ func main() {
 		if err := opener.Open(setupURL(self)); err != nil {
 			log.Printf("warn: could not open the setup page (%v); open it by running this program again", err)
 		}
+	}
+
+	if !*noTray {
+		removeTray := tray.Start(tray.Actions{
+			Version: version,
+			OpenSetup: func() {
+				if err := opener.Open(setupURL(self)); err != nil {
+					log.Printf("warn: could not open the setup page: %v", err)
+				}
+			},
+			Stop: shutdown,
+		})
+		defer removeTray()
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -190,6 +244,65 @@ func main() {
 		log.Fatalf("serve error: %v", err)
 	}
 	log.Printf("stopped")
+
+	// After an update the new program takes over, silently, once the port is free.
+	if exe := restartWith.Load(); exe != nil {
+		os.Remove(runtimePath(configDir))
+		if err := startDetached(*exe); err != nil {
+			log.Printf("could not start the updated companion: %v", err)
+		}
+	}
+}
+
+// restartWith holds the program to start after the server has stopped.
+var restartWith atomic.Pointer[string]
+
+// startDetached starts the companion as a background program that outlives
+// this process.
+func startDetached(exe string) error {
+	cmd := exec.Command(exe, autostart.BackgroundFlag)
+	proc.Detach(cmd)
+	return cmd.Start()
+}
+
+// updateFromCLI implements --update: install the newest version and restart
+// the running companion, if there is one. Returns the process exit code.
+func updateFromCLI(running runtimeState, alive bool) int {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+	src := update.SourceFromEnv()
+	latest, err := update.Latest(ctx, src)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "Could not check for updates:", err)
+		return 1
+	}
+	if update.Compare(latest, version) <= 0 {
+		fmt.Println("Fast Travel Companion", version, "is the latest version.")
+		return 0
+	}
+	exe, err := update.ExePath()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := writable(exe); err != nil {
+		fmt.Fprintln(os.Stderr, "Update failed:", err)
+		return 1
+	}
+	if err := update.Install(ctx, src, latest, runtime.GOOS, runtime.GOARCH, exe); err != nil {
+		fmt.Fprintln(os.Stderr, "Update failed:", err)
+		return 1
+	}
+	fmt.Println("Updated Fast Travel Companion", version, "→", latest)
+	if alive {
+		postSetup(running, "stop")
+		time.Sleep(time.Second)
+		if err := startDetached(exe); err != nil {
+			fmt.Fprintln(os.Stderr, "Updated, but could not restart it:", err)
+			return 1
+		}
+	}
+	return 0
 }
 
 // ---------------------------------------------------------------------------
@@ -304,7 +417,7 @@ func randomHex(n int) (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func indexerName(reg *index.Registry) string {
+func indexerName(reg *index.Live) string {
 	if d := reg.Default(); d != nil {
 		return d.ID()
 	}
@@ -336,4 +449,16 @@ func ensureUTF8Locale() {
 		}
 	}
 	os.Setenv("LC_ALL", "C.UTF-8")
+}
+
+// writable reports, in the user's terms, when the program cannot replace
+// itself — typically because a system package installed it.
+func writable(exe string) error {
+	f, err := os.CreateTemp(filepath.Dir(exe), ".ftc-write-test-*")
+	if err != nil {
+		return fmt.Errorf("this copy was installed by a system package (it is in %s); update it with your package manager", filepath.Dir(exe))
+	}
+	f.Close()
+	os.Remove(f.Name())
+	return nil
 }

@@ -21,12 +21,12 @@ const (
 //   - op "phrase":    Field, Value set; Wildcard nil; Nodes/Node are zero.
 //   - op "regex":     Field, Value set; Wildcard nil; Nodes/Node are zero.
 type Node struct {
-	Op       string  `json:"op"`
-	Nodes    []Node  `json:"nodes,omitempty"`    // and / or
-	Node     *Node   `json:"node,omitempty"`     // not
-	Field    string  `json:"field,omitempty"`    // term / phrase / regex
-	Value    string  `json:"value,omitempty"`    // term / phrase / regex
-	Wildcard *bool   `json:"wildcard,omitempty"` // term only (pointer so false serialises)
+	Op       string `json:"op"`
+	Nodes    []Node `json:"nodes,omitempty"`    // and / or
+	Node     *Node  `json:"node,omitempty"`     // not
+	Field    string `json:"field,omitempty"`    // term / phrase / regex
+	Value    string `json:"value,omitempty"`    // term / phrase / regex
+	Wildcard *bool  `json:"wildcard,omitempty"` // term only (pointer so false serialises)
 }
 
 // boolPtr is a small helper to take the address of a bool literal.

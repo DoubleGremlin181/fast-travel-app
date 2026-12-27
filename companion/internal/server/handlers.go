@@ -34,7 +34,7 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		nonce = ""
 	}
 
-	writeJSON(w, http.StatusOK, protocol.PingResponse{
+	resp := protocol.PingResponse{
 		Name:            s.deps.Name,
 		Version:         s.deps.Version,
 		ProtocolVersion: protocol.ProtocolVersion,
@@ -44,7 +44,34 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		DefaultIndexer:  defaultID,
 		Indexers:        indexers,
 		Proof:           s.deps.Pairing.Proof(origin, nonce),
-	})
+	}
+	if s.deps.Preferred != nil {
+		resp.PreferredIndexer = s.deps.Preferred()
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// handleConfig serves POST /v1/config. Auth required.
+//
+// The only setting a client can change is which index answers searches: an
+// available indexer id, or "" to let the companion choose.
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if !s.requireAuth(w, r) {
+		return
+	}
+	var req protocol.ConfigRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if s.deps.SetPreferred == nil {
+		writeErr(w, http.StatusNotImplemented, protocol.ErrInternal, "this companion cannot change its index")
+		return
+	}
+	if !s.deps.SetPreferred(req.PreferredIndexer) {
+		writeErr(w, http.StatusBadRequest, protocol.ErrIndexerUnavailable, "that index is not available on this computer")
+		return
+	}
+	writeJSON(w, http.StatusOK, protocol.OpenResponse{OK: true})
 }
 
 // handlePair serves POST /v1/pair with {clientName, code}.

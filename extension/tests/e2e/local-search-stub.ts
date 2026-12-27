@@ -225,6 +225,12 @@ async function handleRequest(
     return;
   }
 
+  if (method === "POST" && url === "/v1/config") {
+    await readBody(req);
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
   // Unknown route
   sendJson(res, 404, { error: "not_found", message: `No route for ${method} ${url}` });
 }

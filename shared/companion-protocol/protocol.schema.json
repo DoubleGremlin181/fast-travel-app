@@ -89,6 +89,10 @@
           "type": "boolean",
           "description": "Whether the calling client (identified by its Origin header) is paired."
         },
+        "preferredIndexer": {
+          "type": "string",
+          "description": "The indexer id the user chose, or absent/empty when the companion picks automatically."
+        },
         "proof": {
           "type": "string",
           "description": "HMAC-SHA256(caller's token, the ?c= nonce) in lowercase hex. Present only when the caller's Origin is paired and it sent a nonce. Lets a client confirm the daemon's identity before sending its token."

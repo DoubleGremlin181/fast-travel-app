@@ -81,6 +81,8 @@ export interface PingResponse {
   /** Whether the calling extension (by Origin) is paired. */
   paired: boolean;
   pairingOpen: boolean;
+  /** The index the user chose, or absent/"" when the companion picks (see defaultIndexer). */
+  preferredIndexer?: string;
   /** HMAC-SHA256(caller's token, ?c= nonce), hex. Present only when paired and a nonce was sent. */
   proof?: string;
   defaultIndexer: string;

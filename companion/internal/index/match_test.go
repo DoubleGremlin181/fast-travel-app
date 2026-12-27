@@ -45,11 +45,11 @@ func TestMatches_CaseSensitive(t *testing.T) {
 
 func TestMatches(t *testing.T) {
 	type tc struct {
-		name    string
-		queryS  string
-		mode    query.Mode
-		result  protocol.FileResult
-		want    bool
+		name   string
+		queryS string
+		mode   query.Mode
+		result protocol.FileResult
+		want   bool
 	}
 
 	cases := []tc{

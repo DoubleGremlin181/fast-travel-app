@@ -1,12 +1,15 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"fmt"
 	"html/template"
 	"net/http"
 	"net/url"
 	"time"
+
+	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/update"
 )
 
 var setupTmpl = template.Must(template.New("setup").Parse(setupHTML))
@@ -27,6 +30,8 @@ type setupData struct {
 	Clients    []setupClient
 	Autostart  bool
 	KnowsStart bool
+	CanUpdate  bool
+	Available  string
 	CanStop    bool
 	CanRemove  bool
 	Notice     string
@@ -82,6 +87,10 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 			data.KnowsStart = true
 			data.Autostart = s.deps.Autostart()
 		}
+		data.CanUpdate = s.deps.CheckUpdate != nil && s.deps.InstallUpdate != nil
+		s.updateMu.Lock()
+		data.Available = s.available
+		s.updateMu.Unlock()
 		data.CanStop = s.deps.Stop != nil
 		data.CanRemove = s.deps.Uninstall != nil
 	}
@@ -92,18 +101,79 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 
 // setupAction wraps a POST from the setup page: it requires the key, runs fn,
 // and sends the browser back to the page with a short notice.
-func (s *Server) setupAction(w http.ResponseWriter, r *http.Request, notice string, fn func()) {
+//
+// result, when given, is read after fn and replaces notice — for actions whose
+// message depends on what happened.
+func (s *Server) setupAction(w http.ResponseWriter, r *http.Request, notice string, fn func(), result ...*string) {
 	if !s.keyOK(r) {
 		http.Error(w, "This page has expired. Start Fast Travel Companion again to reopen it.", http.StatusForbidden)
 		return
 	}
 	fn()
+	if len(result) > 0 && result[0] != nil {
+		notice = *result[0]
+	}
 	http.Redirect(w, r, "/setup?k="+url.QueryEscape(s.deps.SetupKey)+"&done="+url.QueryEscape(notice), http.StatusSeeOther)
 }
 
 func (s *Server) handleSetupRevoke(w http.ResponseWriter, r *http.Request) {
 	origin := r.FormValue("origin")
 	s.setupAction(w, r, "Browser removed.", func() { _ = s.deps.Pairing.Revoke(origin) })
+}
+
+// handleSetupCheckUpdate asks GitHub for the newest companion release. This
+// and handleSetupUpdate are the only things that make the companion use the
+// internet, and only on the user's click.
+func (s *Server) handleSetupCheckUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.deps.CheckUpdate == nil {
+		http.NotFound(w, r)
+		return
+	}
+	notice := ""
+	s.setupAction(w, r, "", func() {
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		latest, err := s.deps.CheckUpdate(ctx)
+		s.updateMu.Lock()
+		defer s.updateMu.Unlock()
+		switch {
+		case err != nil:
+			notice = "Could not check for updates. Are you online?"
+		case update.Compare(latest, s.deps.Version) > 0:
+			s.available = latest
+			notice = "Version " + latest + " is available."
+		default:
+			s.available = ""
+			notice = "You have the latest version."
+		}
+	}, &notice)
+}
+
+// handleSetupUpdate installs the version found by the last check.
+func (s *Server) handleSetupUpdate(w http.ResponseWriter, r *http.Request) {
+	if s.deps.InstallUpdate == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !s.keyOK(r) {
+		http.Error(w, "This page has expired.", http.StatusForbidden)
+		return
+	}
+	s.updateMu.Lock()
+	version := s.available
+	s.updateMu.Unlock()
+	if version == "" {
+		http.Redirect(w, r, "/setup?k="+url.QueryEscape(s.deps.SetupKey)+"&done="+url.QueryEscape("Check for updates first."), http.StatusSeeOther)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+	defer cancel()
+	if err := s.deps.InstallUpdate(ctx, version); err != nil {
+		http.Redirect(w, r, "/setup?k="+url.QueryEscape(s.deps.SetupKey)+"&done="+url.QueryEscape("Update failed: "+err.Error()), http.StatusSeeOther)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	fmt.Fprint(w, goodbyeHTML("Updated to version "+version+".", "Fast Travel Companion is restarting. Your connected browsers stay connected; run the program again to reopen this page."))
 }
 
 func (s *Server) handleSetupStop(w http.ResponseWriter, r *http.Request) {
@@ -225,10 +295,21 @@ const setupHTML = `<!DOCTYPE html>
   <div class="card">
     <h2>What this program does</h2>
     <ul style="padding-left:1.2rem;margin:.2rem 0 0;font-size:.92rem">
-      <li>Answers file searches from the browsers listed above, using your system's file index. It listens only on this computer and never connects to the internet.</li>
+      <li>Answers file searches from the browsers listed above, using your system's file index. It listens only on this computer, and only goes online when you click an update button below.</li>
       <li>Opens a file with its default app when you pick it in the results. Programs and scripts are shown in their folder instead of being run.</li>
       {{if .KnowsStart}}<li>{{if .Autostart}}Starts automatically when you log in.{{else}}Does not start automatically; run it again after a restart.{{end}}</li>{{end}}
     </ul>
+    {{if .CanUpdate}}
+    <p style="margin:.8rem 0 0">
+      {{if .Available}}
+      <form method="post" action="/setup/update"><input type="hidden" name="k" value="{{.Key}}"><button type="submit">Install version {{.Available}}</button></form>
+      <span class="meta">Downloads it from GitHub, checks it, and restarts.</span>
+      {{else}}
+      <form method="post" action="/setup/check-update"><input type="hidden" name="k" value="{{.Key}}"><button type="submit">Check for updates</button></form>
+      <span class="meta">Asks GitHub for the newest version. The companion does not check by itself.</span>
+      {{end}}
+    </p>
+    {{end}}
     {{if or .CanStop .CanRemove}}
     <details>
       <summary>Stop or remove</summary>

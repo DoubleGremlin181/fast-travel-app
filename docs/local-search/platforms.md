@@ -9,10 +9,13 @@ the index underneath, and therefore what can be found and how completely.
 |---|---|---|---|---|
 | How it runs | Companion + extension | Companion + extension | Companion + extension | Built into the app |
 | Default index | Everything if its `es` tool is installed, else Windows Search | Spotlight | KDE Baloo, else GNOME Tracker, else plocate | MediaStore |
-| Needs setup | Install companion, pair | Install companion, pair | Install companion, pair; plocate if no desktop index | Grant media access |
-| What is covered | Windows Search: indexed locations (user folders by default). Everything: all local drives | Everything Spotlight indexes (not excluded folders, not most system files) | Baloo/Tracker: your home. plocate: the whole filesystem as of the last `updatedb` (usually daily) | Photos, videos, audio |
-| Documents (PDF, Office) | Yes | Yes | Yes | **No** — see [Android](#android) |
-| Folders as results | Yes | Yes | Yes | No |
+| Needs setup | Install companion, pair | Install companion, pair | Install companion, pair; plocate if no desktop index | Allow all files access (or media only) |
+| What is covered | Windows Search: indexed locations (user folders by default). Everything: all local drives | Everything Spotlight indexes (not excluded folders, not most system files) | Baloo/Tracker: your home. plocate: the whole filesystem as of the last `updatedb` (usually daily) | Shared storage: everything with all files access; photos, videos and audio with media access only |
+| Documents (PDF, Office) | Yes | Yes | Yes | With all files access — see [Android](#android) |
+| Folders as results | Yes | Yes | Yes | With all files access |
+| Searches as you type | Yes | Yes | Yes | Yes |
+| Tray icon | Yes | No (setup page only) | Yes, where the desktop has a tray | n/a |
+| Choose the index in settings | Yes | Only one index | Yes | Only one index |
 
 ## Query features
 
@@ -125,21 +128,34 @@ once, and why results in hidden and dependency folders are ranked down.
 
 ## Android
 
-- Uses `MediaStore.Files` with the photo, video and audio permissions
-  (`READ_MEDIA_*`; `READ_EXTERNAL_STORAGE` on Android 12 and earlier).
-- **Documents are not found.** Since Android 13, those permissions expose only
-  media. PDFs, Office files and downloads created by other apps are hidden
-  from MediaStore queries; seeing them needs the user to pick folders through
-  the Storage Access Framework, which is not implemented.
-- Search runs when you submit, not as you type.
-- Files open through a `FileProvider` content URI with the system chooser.
+- Uses `MediaStore.Files`, the system's own index of shared storage.
+- **Two access levels**, chosen under Settings → Suggestions → Local file search:
+
+  | Level | Finds | Permission |
+  |---|---|---|
+  | All files | Documents, downloads, media and folders — everything in shared storage | "All files access" (`MANAGE_EXTERNAL_STORAGE`), switched on by you on a system settings screen (Android 11+) |
+  | Media only | Photos, videos, audio | `READ_MEDIA_*` (Android 13+) or `READ_EXTERNAL_STORAGE` |
+
+  On Android 10 and earlier the ordinary storage permission already covers every file.
+- "All files access" is not accepted by Google Play for this purpose, so builds
+  that declare it cannot be distributed there.
+- Other apps' private data (`Android/data`, app-internal storage) is never
+  visible, with either level.
+- Search runs as you type, after a short pause.
+- Files open through a `FileProvider` content URI with the system chooser;
+  folders open in the system Files app.
 - No companion, pairing or network is involved.
 
 ## Choosing the index
 
 The companion picks the first available backend in this order: Baloo, Tracker,
-plocate (Linux); Everything, Windows Search (Windows); Spotlight (macOS). To
-force one, put its id in the companion's config file and restart it:
+plocate (Linux); Everything, Windows Search (Windows); Spotlight (macOS). It
+re-checks what is installed about every half minute, so installing Everything
+or plocate later needs no restart.
+
+When more than one is available, the extension's **Settings → Local Search →
+Search index** lets you pick one, or return to Automatic. The choice is saved
+in the companion's config file, which can also be edited by hand:
 
 ```json
 { "preferredIndexer": "plocate" }

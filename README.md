@@ -33,7 +33,7 @@ Every command is yours to configure — change the triggers, point them anywhere
 - **Groups & themes** — organize and personalize your command set, with light/dark modes and multiple styles.
 - **Browser extension** — a fast, focused new tab page plus address-bar integration.
 - **Android app** — a home-screen widget and the ability to launch installed apps straight from search.
-- **Local file search** — `s <query>` finds files on your own computer through an optional companion app for Windows, macOS and Linux, and photos, videos and audio on Android ([details](#local-file-search)).
+- **Local file search** — `s <query>` finds files on your own device: through an optional companion app on Windows, macOS and Linux, and natively on Android ([details](#local-file-search)).
 - **Private by design** — no servers, no accounts, no ads, no tracking. Your settings stay on your device.
 
 ## Install
@@ -100,9 +100,9 @@ Off by default. Once enabled, typing `s <query>` on the new tab page (or in the 
   irm https://raw.githubusercontent.com/DoubleGremlin181/fast-travel-app/main/companion/install.ps1 | iex
   ```
 
-  The companion starts when you log in, listens only on `127.0.0.1`, never connects to the internet, and answers only browsers you paired with a code. It opens files you pick with their default app, and shows programs and scripts in their folder rather than running them. `fast-travel-companion --uninstall` removes it.
+  The companion starts when you log in, listens only on `127.0.0.1`, goes online only when you ask it to update, and answers only browsers you paired with a code. On Windows and most Linux desktops it has a tray icon. Debian/Ubuntu users can install the `.deb` from the companion release instead. It opens files you pick with their default app, and shows programs and scripts in their folder rather than running them. `fast-travel-companion --uninstall` removes it.
 
-- **Android** — built in, no companion. Turn it on under **Settings → Suggestions → Local media search**. It finds photos, videos and audio; Android does not let apps list other apps' documents (PDFs, downloads) without a file picker, so those are not included yet.
+- **Android** — built in, no companion. Turn it on under **Settings → Suggestions → Local file search** and allow **All files access** to search documents, downloads, media and folders (or choose media only for just photos, videos and audio). Because of that permission, Android builds with this feature are distributed outside Google Play.
 
 Local search works on the new tab page, not from the address bar.
 

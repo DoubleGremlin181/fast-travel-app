@@ -225,3 +225,26 @@ test("Step C: view toggle, sort change, and file open", async ({ context, extens
 
   await page.close();
 });
+
+// ── Step D: choosing the search index ────────────────────────────────────────
+
+test("Step D: the search index can be chosen when the companion offers more than one", async ({ context, extensionId }) => {
+  const prePage = await context.newPage();
+  await prePage.goto(`chrome-extension://${extensionId}/options/options.html`);
+  await injectPrefs(prePage, PAIRED_PREFS);
+  await prePage.close();
+
+  const page = await context.newPage();
+  await page.goto(`chrome-extension://${extensionId}/options/options.html#/local-search`);
+  await expect(page.locator(".status.success", { hasText: "Connected" })).toBeVisible({ timeout: 15_000 });
+
+  // The stub offers Baloo and plocate; "Automatic" names the one in use.
+  const select = page.locator("#ls-indexer");
+  await expect(select).toBeVisible();
+  await expect(select.locator("option")).toHaveText(["Automatic (KDE Baloo)", "KDE Baloo", "plocate"]);
+
+  const request = page.waitForRequest((r) => r.url().endsWith("/v1/config") && r.method() === "POST");
+  await select.selectOption("plocate");
+  expect(JSON.parse((await request).postData() ?? "{}")).toEqual({ preferredIndexer: "plocate" });
+  await page.close();
+});

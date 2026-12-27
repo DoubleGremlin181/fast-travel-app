@@ -90,17 +90,25 @@ show you results and **never leave your device**:
     scripts are shown in their folder instead of being run;
   - adds itself to your login startup, and keeps its pairings, settings and a small
     log (no queries or file names) in its own folder in your user profile;
-  - makes no network connections.
+  - connects to the internet only when you ask it to check for or install an update
+    (it then contacts GitHub); searching never does.
+
+  While the Local Search settings screen is open with a connected companion, the
+  extension asks GitHub's public API, at most once a day, for the newest companion
+  version so it can show an update note. No query or file information is included.
 
   `fast-travel-companion --uninstall` removes the startup entry and that folder.
 - On Android, the app queries the system media index directly.
 
 ## Android permissions
 
+- **All files access** (`MANAGE_EXTERNAL_STORAGE`) — optional, and only if you turn it
+  on yourself on Android's settings screen for local file search. It lets the app find
+  documents, downloads, media and folders in shared storage. File names are used only
+  to show you results and are never uploaded.
 - **Photo, video and audio access** (`READ_MEDIA_*`, or `READ_EXTERNAL_STORAGE` on
-  Android 12 and earlier) — requested only when you enable local media search, so the
-  app can find those files on your device. They are never uploaded.
-
+  Android 12 and earlier) — the narrower alternative for local file search, covering
+  only those media files. They are never uploaded.
 - **Internet / network state** — fetch your config URL and search suggestions, as
   described above.
 - **Installed-app query** (`queries`) — on Android 11+ the app reads the list of

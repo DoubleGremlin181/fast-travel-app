@@ -1,7 +1,10 @@
 # Fast Travel Companion — install, run, remove, release
 
-The companion is one small program with no installer and no window. It serves
-file searches to the Fast Travel browser extension on the same computer.
+The companion is one small program with no window. It serves file searches to
+the Fast Travel browser extension on the same computer. On Windows, and on
+Linux desktops with a system tray, it shows a tray icon with **Open setup
+page…** and **Stop**; everywhere, its setup page is the place to pair, update,
+stop or remove it.
 
 ## Install or update
 
@@ -26,7 +29,34 @@ signing team), stop a running copy, replace it and start it.
 | macOS, Linux | `~/.local/bin/fast-travel-companion` |
 | Windows | `%LOCALAPPDATA%\Programs\FastTravelCompanion\fast-travel-companion.exe` |
 
-Running the same command again updates. There is no automatic update.
+**Debian / Ubuntu** — download the `.deb` for your architecture from the
+companion release and install it:
+
+```sh
+sudo apt install ./fast-travel-companion_<version>_amd64.deb
+```
+
+Then start **Fast Travel Companion** from the applications menu. The package
+puts the program in `/usr/bin`, starts it at login for whoever logs in (as that
+user, never as root), and is updated and removed with `apt`.
+
+## Updating
+
+The companion never checks for updates by itself. Three ways to update:
+
+- **Setup page** — run the companion again (or use the tray icon), click
+  **Check for updates**, then **Install version X**. It downloads the release
+  from GitHub, verifies it against the release's `SHA256SUMS` (and the signing
+  team on macOS), replaces its own file and restarts. Connected browsers stay
+  connected.
+- **Command line** — `fast-travel-companion --update` does the same.
+- **Install script** — running the one-line installer again.
+
+The extension's Local Search settings show a note when a newer companion has
+been published (it asks GitHub at most once a day, and only while that screen
+is open with a connected companion).
+
+A copy installed from the `.deb` cannot replace itself; update it with `apt`.
 
 **By hand:** download the file from the
 [companion releases](https://github.com/DoubleGremlin181/fast-travel-app/releases?q=Companion&expanded=true)
@@ -63,7 +93,8 @@ page with a fresh code.
 
 - Keeps its settings, pairings and a small log in its config directory
   (see [security](security.md#what-the-companion-stores)).
-- Makes no network connections.
+- Goes online only when you click **Check for updates** / **Install** or run
+  `--update`; searching never does.
 
 ## Commands
 
@@ -72,6 +103,8 @@ page with a fresh code.
 | `fast-travel-companion` | Start, or — if already running — reopen the setup page |
 | `--background` | Start without opening the setup page (what login startup uses) |
 | `--no-autostart` | Start without registering for login startup |
+| `--no-tray` | Start without the tray icon |
+| `--update` | Download, verify and install the newest version, then restart |
 | `--stop` | Stop the running companion (it starts again at next login) |
 | `--uninstall` | Stop it, remove the login startup entry, delete settings and pairings |
 | `--version` | Print the version |
@@ -92,6 +125,8 @@ After `--uninstall`, delete the program file to finish.
 | Files in Documents/Desktop missing (macOS) | Folder access was declined: System Settings → Privacy & Security → Files and Folders. |
 | A drive or folder missing (Windows Search) | Not in *Indexing Options*. Install Everything for whole-disk search. |
 | Setup page did not open | No default browser handler; run the program from a terminal — it prints the address. |
+| No tray icon (Linux) | The desktop has no tray (stock GNOME needs the AppIndicator extension). Run the program again to open the setup page instead. |
+| "Update failed … installed by a system package" | It was installed from the `.deb`; update with `apt`. |
 
 The log is `companion.log` in the config directory.
 
@@ -110,6 +145,9 @@ scripts/build.sh 1.2.3      # with a version string
 | `fast-travel-companion-windows-amd64.exe` | Windows, built without a console window |
 | `fast-travel-companion-macos-universal` | macOS, Intel + Apple Silicon in one file |
 
+`scripts/build-deb.sh <version> <amd64|arm64>` wraps a built Linux binary into
+`fast-travel-companion_<version>_<arch>.deb`.
+
 The macOS file is assembled from the two architecture builds by
 `scripts/makefat` (a small replacement for `lipo`), so no Mac is needed to
 build it.
@@ -124,10 +162,11 @@ The companion versions independently of the extension and Android app.
 
 The workflow (`.github/workflows/companion-release.yml`):
 
-1. **Build and test** on Linux: `go vet`, `go test`, all four binaries.
+1. **Build and test** on Linux: `go vet`, `go test`, all four binaries and the
+   two `.deb` packages.
 2. **Sign the macOS binary** on a macOS runner (see below) and run it once.
-3. **Publish** a GitHub Release `Companion v<version>` with the four binaries
-   and `SHA256SUMS`. It is published with `make_latest: false`, because the
+3. **Publish** a GitHub Release `Companion v<version>` with the four binaries,
+   the two `.deb` packages and `SHA256SUMS`. It is published with `make_latest: false`, because the
    app's release must stay "latest": the README's Chrome download link and the
    extension's update check both read `/releases/latest`.
 
@@ -158,6 +197,14 @@ macOS will ask for folder access again after each update.
 
 To sign locally, set `SIGNING_IDENTITY` to an identity in your login keychain
 and run the script on the built binary.
+
+### What is not packaged
+
+There is no Windows installer (`.msi`/setup) and no macOS `.pkg` or Homebrew
+cask. A macOS installer package needs a paid "Developer ID Installer"
+certificate to pass Gatekeeper, and neither could be built or tried from the
+Linux environment this was developed in. The one-line installers cover both
+systems.
 
 ### Windows
 

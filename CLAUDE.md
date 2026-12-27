@@ -28,11 +28,14 @@ fast-travel-app/
 │   │   ├── proc/       # OS-specific child-process handling (hidden windows on Windows)
 │   │   ├── protocol/   # wire types (PingResponse, SearchRequest, …)
 │   │   ├── query/      # query parser (simple, glob, regex modes)
-│   │   └── server/     # loopback HTTP API, keyed setup page, per-OS file opener
+│   │   ├── server/     # loopback HTTP API, keyed setup page, per-OS file opener
+│   │   ├── tray/       # tray icon (Windows, Linux; stub on macOS, which would need cgo)
+│   │   └── update/     # find newest companion release, verify, replace the binary
 │   ├── install.sh      # one-line installer for macOS/Linux (checksum + signing-team check)
 │   ├── install.ps1     # one-line installer for Windows
 │   └── scripts/
 │       ├── build.sh    # cross-compile to companion/dist/ (linux-amd64, linux-arm64, windows-amd64, macos-universal)
+│       ├── build-deb.sh # wrap a built Linux binary into a .deb
 │       ├── makefat/    # joins the darwin amd64+arm64 builds into one universal binary (lipo replacement)
 │       └── sign-macos.sh # developer-certificate signing used by the release workflow
 ├── shared/
@@ -124,7 +127,7 @@ The companion daemon versions **independently** of the extension/Android app and
 - **Manual:** Actions → Companion Release → Run workflow → enter a version (e.g. `1.0.0`).
 - **Tag push:** push a `companion-v*` tag (e.g. `git tag companion-v1.0.0 && git push --tags`); the workflow derives the version from the tag.
 
-The workflow has three jobs: **build** (Linux: vet, test, cross-compile `linux-amd64`, `linux-arm64`, `windows-amd64.exe`, `macos-universal`), **sign-macos** (macOS runner: `companion/scripts/sign-macos.sh`), and **publish** (GitHub Release with the four binaries and `SHA256SUMS`).
+The workflow has three jobs: **build** (Linux: vet, test, cross-compile `linux-amd64`, `linux-arm64`, `windows-amd64.exe`, `macos-universal`), **sign-macos** (macOS runner: `companion/scripts/sign-macos.sh`), and **publish** (GitHub Release with the four binaries, two `.deb` packages and `SHA256SUMS`).
 
 - The release is published with `make_latest: false`. The app release must stay "latest": the README's Chrome link and the extension's update check read `/releases/latest`.
 - macOS signing uses a developer certificate without notarization (same approach as the DockDoor fork). It needs the `SIGNING_CERT_P12` and `SIGNING_CERT_PASSWORD` secrets; without them the binary ships ad-hoc signed and the job warns. The signing team must match `TEAM_ID` in `companion/install.sh`.
@@ -160,4 +163,6 @@ Single Purpose policy (issue #36), so the Chrome build is distributed via the
 - **Shared test fixtures:** `shared/test-fixtures/` contains JSON fixtures used by both the extension (Vitest) and Android (JUnit5) to ensure behavioral parity.
 - **Local file search reuses OS indexes:** the companion (desktop) and the Android app never build their own file index; they query the platform's (Windows Search/Everything, Spotlight, Baloo/Tracker/plocate, MediaStore) for a superset of candidates and apply shared matching and ranking on top. Parity between the Go and Kotlin pipelines is held by `shared/companion-protocol/fixtures/`.
 - **Companion trust model:** loopback + Host check, extension-only origins, a one-time code from a setup page that only the companion can open, per-browser tokens, and the extension verifying the companion before sending its token. See `docs/local-search/security.md` before changing any of it.
+- **Android all-files access:** local file search declares `MANAGE_EXTERNAL_STORAGE` so it can find documents and folders, which Google Play does not accept for this use. The Release workflow's "Publish to Google Play" step will therefore be rejected (or put the listing at risk) for builds carrying it — do not run a Play release with this permission in the manifest.
+- **Companion must stay cgo-free:** every target is cross-compiled from Linux with `CGO_ENABLED=0`. That is why the tray icon exists on Windows and Linux only.
 - **Firefox manifest merging:** `manifest.firefox.json` is deep-merged over `manifest.json` at build time by `extension/scripts/build.mjs`, not maintained as a separate full manifest.

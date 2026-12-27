@@ -69,6 +69,12 @@ jobs:
       - name: Cross-build (Linux, Windows, macOS)
         run: companion/scripts/build.sh ci
 
+      - name: Build Debian package
+        run: companion/scripts/build-deb.sh ci amd64
+
+      - name: Check installer scripts parse
+        run: bash -n companion/install.sh && bash -n companion/scripts/sign-macos.sh
+
   extension-e2e:
     name: Extension — e2e tests
     # Pinned: ubuntu-latest moved to 26.04 in Nov 2026, and Playwright 1.59

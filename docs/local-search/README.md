@@ -87,8 +87,10 @@ longest word; Spotlight applies the whole query.
 
 The Android app runs the same parser, matcher, filters and scoring in Kotlin
 (kept in step by the shared fixtures in `shared/companion-protocol/fixtures/`)
-over rows from MediaStore. There is no companion, no pairing and no network.
-See [platforms](platforms.md#android) for what MediaStore can see.
+over rows from MediaStore, as you type. There is no companion, no pairing and
+no network. With "All files access" it covers everything in shared storage;
+with media access only, photos, videos and audio. See
+[platforms](platforms.md#android).
 
 ## Where the code lives
 
@@ -100,6 +102,8 @@ See [platforms](platforms.md#android) for what MediaStore can see.
 | HTTP API, setup page, file opening | `companion/internal/server/` |
 | Pairing, tokens | `companion/internal/pairing/` |
 | Login startup | `companion/internal/autostart/` |
+| Tray icon (Windows, Linux) | `companion/internal/tray/` |
+| Update check and install | `companion/internal/update/` |
 | Extension client (discovery, verification) | `extension/src/core/companion-client.ts` |
 | Results view and toolbar | `extension/src/newtab/local-search-*.ts` |
 | Settings screen | `extension/src/options/screens/local-search.ts` |

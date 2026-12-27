@@ -69,6 +69,14 @@ the typographic quotes PowerShell also accepts — can turn text into script.
 Everything's operators and switches are stripped from terms before they reach
 `es`.
 
+**Updates are verified and never automatic.** The companion contacts GitHub
+only when you click an update button on the setup page or run `--update`. A
+download replaces the program only if its SHA-256 matches the release's
+`SHA256SUMS` and, on macOS, a signed build carries the project's signing team.
+
+**A paired browser can change one setting**: which available index answers
+searches (`POST /v1/config`). Nothing else is configurable over the API.
+
 **Bounded work.** Request bodies are capped at 64 KiB, queries at 1 KiB, pages
 at 200 results, alternatives at 16 per query, and a search at 10 seconds. The
 regex engine is RE2 (linear time). The server has read and idle timeouts.
@@ -80,7 +88,10 @@ actions require the key.
 
 In the browser's local extension storage: your search preferences, the
 pairing token, the last port, and up to 30 recently opened paths (used to rank
-those files higher). Nothing is sent anywhere but `127.0.0.1`.
+those files higher). Queries and file names go only to `127.0.0.1`. Separately,
+while the Local Search settings screen is open with a connected companion, the
+extension asks GitHub's public API (at most once a day) for the newest
+companion version, to show an update note.
 
 ## What the companion stores
 
@@ -113,7 +124,10 @@ startup entry.
 - **Search results are file names and paths.** A paired browser extension can
   enumerate them. Pair only the Fast Travel extension.
 - **Binaries are not notarized (macOS) or Authenticode-signed (Windows).** The
-  installers verify a SHA-256 checksum, and on macOS the signing team. See the
+  installers and the built-in updater verify a SHA-256 checksum, and on macOS
+  the signing team. The checksum file comes from the same release, so this
+  protects against a corrupted or swapped download, not against someone who
+  can publish releases to the repository. See the
   [companion guide](companion.md).
 
 ## Reporting a problem

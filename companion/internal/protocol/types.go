@@ -66,25 +66,25 @@ type DateRange struct {
 
 // Filters are optional server-side filters applied before pagination.
 type Filters struct {
-	Types         []FileType  `json:"types,omitempty"`
-	CreatedRange  *DateRange  `json:"createdRange,omitempty"`
-	ModifiedRange *DateRange  `json:"modifiedRange,omitempty"`
-	PathPrefix    string      `json:"pathPrefix,omitempty"`
-	TitleOnly     bool        `json:"titleOnly,omitempty"`
-	Content       bool        `json:"content,omitempty"`
+	Types         []FileType `json:"types,omitempty"`
+	CreatedRange  *DateRange `json:"createdRange,omitempty"`
+	ModifiedRange *DateRange `json:"modifiedRange,omitempty"`
+	PathPrefix    string     `json:"pathPrefix,omitempty"`
+	TitleOnly     bool       `json:"titleOnly,omitempty"`
+	Content       bool       `json:"content,omitempty"`
 }
 
 // SearchRequest is the body of POST /v1/search.
 type SearchRequest struct {
-	Query         string      `json:"query"`
-	QueryMode     query.Mode  `json:"queryMode"`
-	Sort          Sort        `json:"sort"`
-	Filters       Filters     `json:"filters"`
-	Page          int         `json:"page"`
-	PageSize      int         `json:"pageSize"`
-	History       []string    `json:"history,omitempty"`
-	CaseSensitive bool        `json:"caseSensitive,omitempty"`
-	ExactPhrase   bool        `json:"exactPhrase,omitempty"`
+	Query         string     `json:"query"`
+	QueryMode     query.Mode `json:"queryMode"`
+	Sort          Sort       `json:"sort"`
+	Filters       Filters    `json:"filters"`
+	Page          int        `json:"page"`
+	PageSize      int        `json:"pageSize"`
+	History       []string   `json:"history,omitempty"`
+	CaseSensitive bool       `json:"caseSensitive,omitempty"`
+	ExactPhrase   bool       `json:"exactPhrase,omitempty"`
 }
 
 // SearchResponse is the successful response from POST /v1/search.
@@ -99,12 +99,12 @@ type SearchResponse struct {
 
 // Capabilities describes what an indexer supports natively.
 type Capabilities struct {
-	BooleanOps      bool `json:"booleanOps"`
-	PrefixWildcard  bool `json:"prefixWildcard"`
-	InfixWildcard   bool `json:"infixWildcard"`
-	Regex           bool `json:"regex"`
-	PathScope       bool `json:"pathScope"`
-	Content         bool `json:"content"`
+	BooleanOps     bool `json:"booleanOps"`
+	PrefixWildcard bool `json:"prefixWildcard"`
+	InfixWildcard  bool `json:"infixWildcard"`
+	Regex          bool `json:"regex"`
+	PathScope      bool `json:"pathScope"`
+	Content        bool `json:"content"`
 }
 
 // IndexerInfo describes one search indexer available on the host.
@@ -117,14 +117,17 @@ type IndexerInfo struct {
 
 // PingResponse is the response from GET /v1/ping.
 type PingResponse struct {
-	Name           string        `json:"name"`
-	Version        string        `json:"version"`
-	ProtocolVersion int          `json:"protocolVersion"`
-	OS             OS            `json:"os"`
-	Paired         bool          `json:"paired"`
-	PairingOpen    bool          `json:"pairingOpen"`
-	DefaultIndexer string        `json:"defaultIndexer"`
-	Indexers       []IndexerInfo `json:"indexers"`
+	Name            string        `json:"name"`
+	Version         string        `json:"version"`
+	ProtocolVersion int           `json:"protocolVersion"`
+	OS              OS            `json:"os"`
+	Paired          bool          `json:"paired"`
+	PairingOpen     bool          `json:"pairingOpen"`
+	DefaultIndexer  string        `json:"defaultIndexer"`
+	Indexers        []IndexerInfo `json:"indexers"`
+	// PreferredIndexer is the backend the user chose, or "" when the companion
+	// picks automatically (DefaultIndexer says which one that is).
+	PreferredIndexer string `json:"preferredIndexer,omitempty"`
 	// Proof is HMAC-SHA256(caller's token, the ?c= nonce) in hex. Present only
 	// when the caller's Origin is paired and it sent a nonce. It lets a client
 	// confirm it is talking to the companion it paired with — and that its
@@ -142,6 +145,12 @@ type PairRequest struct {
 // PairResponse is the successful response from POST /v1/pair.
 type PairResponse struct {
 	Token string `json:"token"`
+}
+
+// ConfigRequest is the body of POST /v1/config.
+type ConfigRequest struct {
+	// PreferredIndexer is an available indexer id, or "" for automatic.
+	PreferredIndexer string `json:"preferredIndexer"`
 }
 
 // OpenRequest is the body of POST /v1/open.
