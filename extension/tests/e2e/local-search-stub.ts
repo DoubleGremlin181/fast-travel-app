@@ -13,6 +13,7 @@
  */
 
 import * as http from "node:http";
+import crypto from "node:crypto";
 
 // ── Internal state ────────────────────────────────────────────────────────────
 
@@ -63,6 +64,11 @@ function buildPingResponse() {
     ],
   };
 }
+
+/** Token the stub issues and proves knowledge of. */
+export const STUB_TOKEN = "e2e-test-token";
+/** The pairing code the stub's (imaginary) setup page shows. */
+export const STUB_PAIRING_CODE = "123456";
 
 // ── Canned search response ────────────────────────────────────────────────────
 
@@ -169,14 +175,27 @@ async function handleRequest(
 
   // ── Routes ──────────────────────────────────────────────────────────────────
 
-  if (method === "GET" && url === "/v1/ping") {
-    sendJson(res, 200, buildPingResponse());
+  if ((method === "GET" || method === "POST") && url !== undefined && url.split("?")[0] === "/v1/ping") {
+    // Like the real companion: with a nonce, prove knowledge of the token.
+    const nonce = new URL(url, "http://127.0.0.1").searchParams.get("c");
+    const ping = buildPingResponse() as Record<string, unknown>;
+    if (nonce) {
+      ping.proof = crypto.createHmac("sha256", STUB_TOKEN).update(nonce).digest("hex");
+    }
+    sendJson(res, 200, ping);
     return;
   }
 
   if (method === "POST" && url === "/v1/pair") {
+    const raw = await readBody(req);
+    let code = "";
+    try { code = String((JSON.parse(raw) as Record<string, unknown>).code ?? ""); } catch { /* ignore */ }
+    if (code !== STUB_PAIRING_CODE) {
+      sendJson(res, 403, { error: "bad_code", message: "wrong code" });
+      return;
+    }
     paired = true;
-    sendJson(res, 200, { token: "e2e-test-token" });
+    sendJson(res, 200, { token: STUB_TOKEN });
     return;
   }
 

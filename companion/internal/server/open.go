@@ -4,6 +4,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+
+	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/proc"
 )
 
 // Opener opens or reveals a file using the host OS's default mechanism.
@@ -23,9 +25,10 @@ func openCommand(goos, path string, reveal bool) (name string, args []string) {
 			// explorer /select,<path> highlights the file in Explorer.
 			return "explorer", []string{"/select," + path}
 		}
-		// cmd /c start "" <path> opens with the default application.
-		// The empty string is the window title (required by start).
-		return "cmd", []string{"/c", "start", "", path}
+		// Hand the path to the shell's file-association handler directly.
+		// Going through `cmd /c start` would let cmd.exe interpret & | ^ %
+		// in a file name as commands.
+		return "rundll32", []string{"url.dll,FileProtocolHandler", path}
 	case "darwin":
 		if reveal {
 			// open -R reveals (selects) the file in Finder.
@@ -49,13 +52,30 @@ var _ Opener = (*OSOpener)(nil)
 // Open opens path in its default application for the current OS.
 func (o *OSOpener) Open(path string) error {
 	name, args := openCommand(runtime.GOOS, path, false)
-	return exec.Command(name, args...).Run()
+	return run(name, args)
 }
 
 // Reveal shows path's location in the host file manager for the current OS.
 func (o *OSOpener) Reveal(path string) error {
 	name, args := openCommand(runtime.GOOS, path, true)
-	return exec.Command(name, args...).Run()
+	return run(name, args)
+}
+
+// run starts the opener without waiting for it to finish.
+//
+// xdg-open stays in the foreground for as long as the program it launched
+// runs when that program was not already open (the first browser window, an
+// image viewer), so waiting would block the caller — at first run, before the
+// companion had even started serving. Only a failure to start is an error;
+// exit statuses are ignored (explorer.exe, for one, exits 1 on success).
+func run(name string, args []string) error {
+	cmd := exec.Command(name, args...)
+	proc.Hide(cmd)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go cmd.Wait() //nolint:errcheck // reap the child
+	return nil
 }
 
 // NewOpener returns an Opener appropriate for the current OS.

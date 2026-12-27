@@ -5,8 +5,9 @@
  * Callers receive typed results or a CompanionError — never raw Response
  * objects or URL strings.
  *
- * Token hygiene: the token is placed into the Authorization header only.
- * It is never logged, thrown in error messages, or stored in this module.
+ * Token hygiene: the token is placed into the Authorization header only, and
+ * only after the daemon on that port has proved it holds the same token (see
+ * verifyCompanion). It is never logged or thrown in error messages.
  */
 
 import type {
@@ -28,13 +29,31 @@ export const DISCOVERY_PORTS: readonly number[] = [
 /** Per-port timeout for ping probes during discovery. */
 export const PING_TIMEOUT_MS = 500;
 
-/**
- * Minimum protocolVersion accepted from the companion daemon.
- * Companions advertising a lower version are treated as not found so that the
- * settings UI shows "not connected / needs update" rather than silently
- * operating against an incompatible protocol.
- */
+/** Oldest and newest companion protocolVersion this extension can talk to. */
 export const MIN_PROTOCOL_VERSION = 1;
+export const MAX_PROTOCOL_VERSION = 1;
+
+/** Whether a companion's protocol version is one this extension understands. */
+export type Compatibility = "ok" | "companionTooOld" | "extensionTooOld";
+
+export function compatibility(ping: PingResponse): Compatibility {
+  if (ping.protocolVersion < MIN_PROTOCOL_VERSION) return "companionTooOld";
+  if (ping.protocolVersion > MAX_PROTOCOL_VERSION) return "extensionTooOld";
+  return "ok";
+}
+
+/** What discover() found on a port. */
+export interface DiscoverResult {
+  port: number;
+  ping: PingResponse;
+  /**
+   * True when the daemon proved it holds this extension's token: it is the
+   * companion we paired with, and the token is still valid. Only then is the
+   * token sent to it.
+   */
+  verified: boolean;
+  compat: Compatibility;
+}
 
 // ── Error class ──────────────────────────────────────────────────────────────
 
@@ -65,19 +84,86 @@ function baseUrl(port: number): string {
 /**
  * Attempt a single /v1/ping on the given port. Returns the PingResponse on
  * success, or null if the port is unreachable, times out, or returns non-200.
+ * With a nonce the companion adds a proof when this extension is paired.
  */
-async function pingPort(port: number): Promise<PingResponse | null> {
+async function pingPort(port: number, nonce?: string): Promise<PingResponse | null> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PING_TIMEOUT_MS);
   try {
-    const res = await fetch(`${baseUrl(port)}/ping`, { signal: controller.signal });
+    const url = nonce ? `${baseUrl(port)}/ping?c=${nonce}` : `${baseUrl(port)}/ping`;
+    // POST when asking for a proof: the proof is keyed by our Origin, and
+    // browsers leave the Origin header off an extension's GET requests.
+    const res = await fetch(url, { signal: controller.signal, method: nonce ? "POST" : "GET" });
     if (!res.ok) return null;
-    return (await res.json()) as PingResponse;
+    const body = (await res.json()) as PingResponse;
+    if (!body || body.name !== COMPANION_NAME || typeof body.protocolVersion !== "number") return null;
+    return body;
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
   }
+}
+
+const COMPANION_NAME = "fast-travel-companion";
+
+function randomNonce(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+async function hmacHex(key: string, message: string): Promise<string> {
+  const enc = new TextEncoder();
+  const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", k, enc.encode(message));
+  return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** Ports whose daemon has proved it holds the given token, this session. */
+const trusted = new Map<number, string>();
+
+/**
+ * Ping a port with a fresh nonce and check the daemon's proof,
+ * HMAC-SHA256(token, nonce). Something else listening on the companion's port
+ * cannot produce it, so it never gets to see the token.
+ */
+async function verifyCompanion(port: number, token: string): Promise<PingResponse | null> {
+  const nonce = randomNonce();
+  const ping = await pingPort(port, nonce);
+  if (ping === null || typeof ping.proof !== "string") return null;
+  if (ping.proof !== (await hmacHex(token, nonce))) return null;
+  trusted.set(port, token);
+  return ping;
+}
+
+async function requireTrusted(port: number, token: string): Promise<void> {
+  const known = trusted.get(port);
+  if (known === token || known === ANY_TOKEN) return;
+  if ((await verifyCompanion(port, token)) !== null) return;
+  // Tell "nothing is listening" apart from "something is, but not our companion".
+  if ((await pingPort(port)) === null) {
+    throw new CompanionError("network", "The companion is not reachable.");
+  }
+  throw new CompanionError("unauthorized", "This browser is not paired with the companion on this computer.");
+}
+
+/** Test hook: treat a port as verified for a token without a network round trip. */
+export function _trustForTest(port: number, token: string): void {
+  trusted.set(port, token);
+}
+
+/** Test hook: treat a port as verified whatever token is used. */
+export function _trustAnyTokenForTest(port: number): void {
+  trusted.set(port, ANY_TOKEN);
+}
+
+/** Never a real token (tokens are hex); only _trustAnyTokenForTest stores it. */
+const ANY_TOKEN = "\u0000any";
+
+/** Test hook: forget every verified port. */
+export function _resetTrustForTest(): void {
+  trusted.clear();
 }
 
 /**
@@ -99,53 +185,57 @@ async function parseErrorBody(res: Response): Promise<ErrorResponse | undefined>
 // ── Public API ───────────────────────────────────────────────────────────────
 
 /**
- * Discover the companion daemon by probing ports 7333–7343.
+ * Find the companion by probing the last-known port, then ports 7333–7343.
  *
- * - Checks the last-known port (stored in local-search prefs) first.
- * - Falls back to a full port scan if the cached port is absent or fails.
- * - Caches the found port in prefs so subsequent calls are fast.
- * - Returns null when no companion is running on any port.
+ * When this browser is paired, a port only counts as the companion if it
+ * passes verifyCompanion; all ports are scanned for one that does before
+ * settling for an unverified responder (which is shown as "needs pairing" and
+ * is never sent the token). The found port is cached in prefs.
  */
-export async function discover(): Promise<{ port: number; ping: PingResponse } | null> {
+export async function discover(): Promise<DiscoverResult | null> {
   const prefs = await getLocalSearchPrefs();
+  const ports =
+    prefs.port !== undefined
+      ? [prefs.port, ...DISCOVERY_PORTS.filter((p) => p !== prefs.port)]
+      : [...DISCOVERY_PORTS];
 
-  // Fast path: try the cached port first.
-  if (prefs.port !== undefined) {
-    const ping = await pingPort(prefs.port);
-    if (ping !== null && ping.protocolVersion >= MIN_PROTOCOL_VERSION) {
-      return { port: prefs.port, ping };
+  let fallback: DiscoverResult | null = null;
+  for (const port of ports) {
+    if (prefs.token) {
+      const ping = await verifyCompanion(port, prefs.token);
+      if (ping !== null) {
+        if (port !== prefs.port) await setLocalSearchPrefs({ port });
+        return { port, ping, verified: true, compat: compatibility(ping) };
+      }
+      trusted.delete(port);
+    }
+    if (fallback === null) {
+      const ping = await pingPort(port);
+      if (ping !== null) {
+        fallback = { port, ping, verified: false, compat: compatibility(ping) };
+        if (!prefs.token) break; // nothing to verify: first responder is it
+      }
     }
   }
-
-  // Full scan: try every port in order, skipping the cached port we already tried.
-  const portsToScan =
-    prefs.port !== undefined ? DISCOVERY_PORTS.filter((p) => p !== prefs.port) : DISCOVERY_PORTS;
-  for (const port of portsToScan) {
-    const ping = await pingPort(port);
-    if (ping !== null && ping.protocolVersion >= MIN_PROTOCOL_VERSION) {
-      await setLocalSearchPrefs({ port });
-      return { port, ping };
-    }
+  if (fallback !== null && fallback.port !== prefs.port) {
+    await setLocalSearchPrefs({ port: fallback.port });
   }
-
-  return null;
+  return fallback;
 }
 
 /**
- * Pair with the companion. Requires the companion's pairing window to be open.
+ * Pair with the companion using the code shown on its setup page.
  *
- * @param port       Active companion port (from discover).
- * @param clientName Human-readable client label, e.g. "Fast Travel (Chrome)".
  * @returns The Bearer token to use in subsequent authenticated calls.
- * @throws CompanionError  code "pairing_closed" (403) | "network" | other ErrorCode.
+ * @throws CompanionError  code "bad_code" | "pairing_closed" | "network" | other ErrorCode.
  */
-export async function pair(port: number, clientName: string): Promise<string> {
+export async function pair(port: number, clientName: string, code: string): Promise<string> {
   let res: Response;
   try {
     res = await fetch(`${baseUrl(port)}/pair`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clientName }),
+      body: JSON.stringify({ clientName, code }),
     });
   } catch (e) {
     throw new CompanionError("network", (e as Error).message);
@@ -159,29 +249,9 @@ export async function pair(port: number, clientName: string): Promise<string> {
   }
 
   const body = (await res.json()) as { token: string };
+  // The companion that just issued the token is by definition the right one.
+  trusted.set(port, body.token);
   return body.token;
-}
-
-/**
- * Ask the companion to open its pairing confirmation window. The user must
- * confirm on the companion side before pair() will succeed.
- *
- * @param port  Active companion port (from discover).
- * @throws CompanionError on network failure or non-OK response.
- */
-export async function openPairingWindow(port: number): Promise<void> {
-  let res: Response;
-  try {
-    res = await fetch(`${baseUrl(port)}/pairing/open`, { method: "POST" });
-  } catch (e) {
-    throw new CompanionError("network", (e as Error).message);
-  }
-
-  if (!res.ok) {
-    const errBody = await parseErrorBody(res);
-    const code: ErrorCode = errBody?.error ?? "internal";
-    throw new CompanionError(code, errBody?.message ?? `HTTP ${res.status}`, errBody);
-  }
 }
 
 /**
@@ -197,6 +267,7 @@ export async function search(
   token: string,
   req: SearchRequest,
 ): Promise<SearchResponse> {
+  await requireTrusted(port, token);
   let res: Response;
   try {
     res = await fetch(`${baseUrl(port)}/search`, {
@@ -241,6 +312,7 @@ export async function openFile(
   path: string,
   reveal = false,
 ): Promise<void> {
+  await requireTrusted(port, token);
   let res: Response;
   try {
     res = await fetch(`${baseUrl(port)}/open`, {

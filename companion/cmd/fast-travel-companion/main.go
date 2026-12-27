@@ -1,23 +1,33 @@
 // Command fast-travel-companion is the companion daemon for the Fast Travel
-// browser extension. It exposes a loopback HTTP server that the extension
-// uses to search files on the local machine via native OS indexers (Baloo,
-// Tracker, plocate). The daemon must be running before the extension can
-// execute local-file searches.
+// browser extension. It serves file searches to paired extensions over a
+// loopback HTTP API, using the file index the operating system already keeps.
 //
-// Version is injected at build time via ldflags:
+// Started by the user it opens its setup page; started at login (--background)
+// it stays silent. Starting it while it is already running just opens the
+// setup page of the running instance.
+//
+// The version is injected at build time:
 //
 //	go build -ldflags "-X main.version=1.2.3" ./cmd/fast-travel-companion
 package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,92 +42,276 @@ import (
 // version is set via -ldflags at build time; falls back to "dev".
 var version = "dev"
 
+const appName = "fast-travel-companion"
+
 func main() {
-	// --- 1. Config dir ---
+	var (
+		showVersion = flag.Bool("version", false, "print the version and exit")
+		background  = flag.Bool("background", false, "start without opening the setup page (used by the login autostart entry)")
+		noAutostart = flag.Bool("no-autostart", false, "do not register the companion to start at login")
+		stop        = flag.Bool("stop", false, "stop the running companion")
+		uninstall   = flag.Bool("uninstall", false, "stop the companion, remove it from login startup and delete its settings")
+	)
+	flag.Parse()
+
+	if *showVersion {
+		fmt.Println(appName, version)
+		return
+	}
+
 	userCfgDir, err := os.UserConfigDir()
 	if err != nil {
-		log.Fatalf("fast-travel-companion: cannot determine user config dir: %v", err)
+		log.Fatalf("%s: cannot determine user config dir: %v", appName, err)
 	}
-	configDir := filepath.Join(userCfgDir, "fast-travel-companion")
+	configDir := filepath.Join(userCfgDir, appName)
 
-	// --- 2. Load config ---
+	running, alive := findRunning(configDir)
+	switch {
+	case *stop:
+		if alive {
+			postSetup(running, "stop")
+		}
+		return
+	case *uninstall:
+		if alive {
+			postSetup(running, "uninstall")
+		} else {
+			removeEverything(configDir)
+		}
+		fmt.Println("Fast Travel Companion was removed from startup and its settings deleted. You can now delete this program file.")
+		return
+	case alive:
+		// Already running: a second start is the user asking for the setup page.
+		if !*background {
+			if err := server.NewOpener().Open(setupURL(running)); err != nil {
+				fmt.Println("Fast Travel Companion is already running. Setup page:", setupURL(running))
+			}
+		}
+		return
+	}
+
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		log.Fatalf("%s: cannot create %s: %v", appName, configDir, err)
+	}
+	logTo(configDir)
+
 	cfg, cfgErr := config.Load(configDir)
 	if cfgErr != nil {
-		log.Printf("fast-travel-companion: warn: could not load config (%v); using defaults", cfgErr)
+		log.Printf("warn: could not load config (%v); using defaults", cfgErr)
 	}
 	cfg = cfg.WithDefaults()
 
-	// --- 3. Detect indexers ---
+	ensureUTF8Locale()
 	reg := index.Detect(index.ExecRunner{}, cfg.PreferredIndexer)
 
-	// --- 4. Pairing manager ---
-	pm, err := pairing.New(configDir, cfg.AllowedOrigins)
+	pm, err := pairing.New(configDir)
 	if err != nil {
-		log.Fatalf("fast-travel-companion: pairing.New: %v", err)
+		log.Fatalf("pairing: %v", err)
 	}
 
-	// --- 5. Bind loopback port ---
 	ln, port, err := server.ListenLoopback(cfg.Port)
 	if err != nil {
-		log.Fatalf("fast-travel-companion: %v", err)
+		log.Fatalf("%v", err)
 	}
 
-	// --- 6. Build server ---
+	setupKey, err := randomHex(24)
+	if err != nil {
+		log.Fatalf("cannot generate setup key: %v", err)
+	}
+	self := runtimeState{Port: port, SetupKey: setupKey, PID: os.Getpid()}
+	if err := writeRuntime(configDir, self); err != nil {
+		log.Fatalf("cannot write runtime state: %v", err)
+	}
+	defer os.Remove(runtimePath(configDir))
+
+	httpSrv := &http.Server{
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	var once sync.Once
+	shutdown := func() {
+		once.Do(func() {
+			// Give the page that asked for the stop time to receive its reply.
+			time.Sleep(300 * time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = httpSrv.Shutdown(ctx)
+		})
+	}
+
 	opener := server.NewOpener()
-	srv := server.New(server.Deps{
-		Registry: reg,
-		Pairing:  pm,
-		Opener:   opener,
-		Name:     "fast-travel-companion",
-		Version:  version,
-		OS:       protocolOS(runtime.GOOS),
-		Port:     port,
-	})
+	httpSrv.Handler = server.New(server.Deps{
+		Registry:  reg,
+		Pairing:   pm,
+		Opener:    opener,
+		Name:      appName,
+		Version:   version,
+		OS:        protocolOS(runtime.GOOS),
+		Port:      port,
+		SetupKey:  setupKey,
+		Autostart: autostart.IsInstalled,
+		Stop:      shutdown,
+		Uninstall: func() {
+			// Remove first: once shutdown returns, main exits and would take
+			// this goroutine with it.
+			removeEverything(configDir)
+			shutdown()
+		},
+	}).Handler()
 
-	// --- 7. OS autostart (best-effort) ---
-	selfPath := selfExecPath()
-	if selfPath == "" {
-		log.Printf("fast-travel-companion: warn: could not determine executable path; skipping autostart")
-	} else {
-		if err := autostart.Install(selfPath); err != nil {
-			log.Printf("fast-travel-companion: warn: could not install autostart entry: %v", err)
+	if !*noAutostart {
+		if selfPath, err := os.Executable(); err != nil {
+			log.Printf("warn: could not determine executable path; not registering for login startup")
+		} else if err := autostart.Install(selfPath); err != nil {
+			log.Printf("warn: could not register for login startup: %v", err)
 		}
 	}
 
-	// --- 8. First-run: open pairing window + setup page ---
-	if !pm.Paired() {
-		pm.OpenPairingWindow(5 * time.Minute)
-		setupURL := fmt.Sprintf("http://127.0.0.1:%d/setup", port)
-		if err := opener.Open(setupURL); err != nil {
-			log.Printf("fast-travel-companion: warn: could not open setup page (%v)", err)
+	if !*background {
+		if err := opener.Open(setupURL(self)); err != nil {
+			log.Printf("warn: could not open the setup page (%v); open it by running this program again", err)
 		}
 	}
-
-	// --- 9. Serve with graceful shutdown ---
-	httpSrv := &http.Server{Handler: srv.Handler()}
 
 	sigCh := make(chan os.Signal, 1)
+	// SIGHUP is ignored so closing the terminal the companion was started from
+	// does not stop it.
+	signal.Ignore(syscall.SIGHUP)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
 	go func() {
 		sig := <-sigCh
-		log.Printf("fast-travel-companion: received %v — shutting down", sig)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := httpSrv.Shutdown(ctx); err != nil {
-			log.Printf("fast-travel-companion: shutdown error: %v", err)
-		}
+		log.Printf("received %v — shutting down", sig)
+		shutdown()
 	}()
 
-	log.Printf("fast-travel-companion v%s listening on http://127.0.0.1:%d", version, port)
+	log.Printf("%s v%s listening on http://127.0.0.1:%d (indexer: %s)", appName, version, port, indexerName(reg))
 	if err := httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("fast-travel-companion: serve error: %v", err)
+		log.Fatalf("serve error: %v", err)
 	}
-	log.Printf("fast-travel-companion: stopped")
+	log.Printf("stopped")
+}
+
+// ---------------------------------------------------------------------------
+// Runtime state: how a second start finds the running instance
+// ---------------------------------------------------------------------------
+
+// runtimeState is written to the user's config directory (mode 0600) while the
+// companion runs. Being able to read it is what proves "I am this user".
+type runtimeState struct {
+	Port     int    `json:"port"`
+	SetupKey string `json:"setupKey"`
+	PID      int    `json:"pid"`
+}
+
+func runtimePath(configDir string) string { return filepath.Join(configDir, "runtime.json") }
+
+func writeRuntime(configDir string, st runtimeState) error {
+	data, err := json.Marshal(st)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(runtimePath(configDir), data, 0600)
+}
+
+// findRunning returns the recorded state and whether a companion is actually
+// answering on that port (the file may be left over from a crash).
+func findRunning(configDir string) (runtimeState, bool) {
+	var st runtimeState
+	data, err := os.ReadFile(runtimePath(configDir))
+	if err != nil || json.Unmarshal(data, &st) != nil || st.Port == 0 {
+		return st, false
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/ping", st.Port))
+	if err != nil {
+		return st, false
+	}
+	defer resp.Body.Close()
+	var ping protocol.PingResponse
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ping) != nil || ping.Name != appName {
+		return st, false
+	}
+	return st, true
+}
+
+func setupURL(st runtimeState) string {
+	return fmt.Sprintf("http://127.0.0.1:%d/setup?k=%s", st.Port, url.QueryEscape(st.SetupKey))
+}
+
+// postSetup asks the running instance to stop or uninstall itself.
+func postSetup(st runtimeState, action string) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Post(
+		fmt.Sprintf("http://127.0.0.1:%d/setup/%s", st.Port, action),
+		"application/x-www-form-urlencoded",
+		strings.NewReader("k="+url.QueryEscape(st.SetupKey)),
+	)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "could not reach the running companion:", err)
+		return
+	}
+	resp.Body.Close()
+}
+
+// removeEverything undoes what the companion put on the machine other than its
+// own program file: the login-startup entry and the config directory.
+func removeEverything(configDir string) {
+	// Windows cannot delete a file that is open, so let go of the log first.
+	if logFile != nil {
+		log.SetOutput(os.Stderr)
+		logFile.Close()
+		logFile = nil
+	}
+	if err := autostart.Uninstall(); err != nil {
+		log.Printf("warn: could not remove the login startup entry: %v", err)
+	}
+	if err := os.RemoveAll(configDir); err != nil {
+		log.Printf("warn: could not delete %s: %v", configDir, err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+// logTo sends the log to companion.log in the config directory as well as
+// stderr: started at login, or built as a windowless program on Windows, the
+// companion has no terminal to write to. The file is restarted once it passes
+// 1 MiB.
+func logTo(configDir string) {
+	path := filepath.Join(configDir, "companion.log")
+	flags := os.O_CREATE | os.O_WRONLY | os.O_APPEND
+	if info, err := os.Stat(path); err == nil && info.Size() > 1<<20 {
+		flags = os.O_CREATE | os.O_WRONLY | os.O_TRUNC
+	}
+	f, err := os.OpenFile(path, flags, 0600)
+	if err != nil {
+		return
+	}
+	logFile = f
+	log.SetOutput(io.MultiWriter(os.Stderr, f))
+}
+
+// logFile is the open companion.log, if any.
+var logFile *os.File
+
+func randomHex(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func indexerName(reg *index.Registry) string {
+	if d := reg.Default(); d != nil {
+		return d.ID()
+	}
+	return "none"
 }
 
 // protocolOS maps runtime.GOOS to the protocol.OS value reported in /v1/ping.
-// darwin → "macos"; all others pass through ("linux", "windows", …).
 func protocolOS(goos string) protocol.OS {
 	if goos == "darwin" {
 		return protocol.OSMacOS
@@ -125,12 +319,21 @@ func protocolOS(goos string) protocol.OS {
 	return protocol.OS(goos)
 }
 
-// selfExecPath returns the path to the running executable.
-// On failure it returns an empty string (autostart will be skipped gracefully).
-func selfExecPath() string {
-	path, err := os.Executable()
-	if err != nil {
-		return ""
+// ensureUTF8Locale gives the index tools a UTF-8 locale when the companion was
+// started without one (a login autostart entry often has LANG unset). In the
+// C locale locate rejects any non-ASCII pattern, so accented, CJK and emoji
+// queries would silently find nothing.
+func ensureUTF8Locale() {
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		return
 	}
-	return path
+	for _, name := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		if v := os.Getenv(name); v != "" {
+			if !strings.Contains(strings.ToUpper(strings.ReplaceAll(v, "-", "")), "UTF8") {
+				os.Setenv("LC_ALL", "C.UTF-8")
+			}
+			return
+		}
+	}
+	os.Setenv("LC_ALL", "C.UTF-8")
 }

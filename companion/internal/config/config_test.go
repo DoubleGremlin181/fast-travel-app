@@ -23,9 +23,6 @@ func TestLoad_MissingFile(t *testing.T) {
 	if cfg.PreferredIndexer != "" {
 		t.Errorf("PreferredIndexer: got %q, want empty", cfg.PreferredIndexer)
 	}
-	if len(cfg.AllowedOrigins) != 0 {
-		t.Errorf("AllowedOrigins: got %v, want nil/empty", cfg.AllowedOrigins)
-	}
 }
 
 // TestLoad_Malformed returns an error for invalid JSON.
@@ -47,7 +44,6 @@ func TestLoad_RoundTrip(t *testing.T) {
 	original := config.Config{
 		Port:             8080,
 		PreferredIndexer: "plocate",
-		AllowedOrigins:   []string{"chrome-extension://abc", "moz-extension://xyz"},
 	}
 	if err := config.Save(dir, original); err != nil {
 		t.Fatalf("Save: %v", err)
@@ -61,15 +57,6 @@ func TestLoad_RoundTrip(t *testing.T) {
 	}
 	if loaded.PreferredIndexer != original.PreferredIndexer {
 		t.Errorf("PreferredIndexer: got %q, want %q", loaded.PreferredIndexer, original.PreferredIndexer)
-	}
-	if len(loaded.AllowedOrigins) != len(original.AllowedOrigins) {
-		t.Errorf("AllowedOrigins length: got %d, want %d", len(loaded.AllowedOrigins), len(original.AllowedOrigins))
-	} else {
-		for i, o := range original.AllowedOrigins {
-			if loaded.AllowedOrigins[i] != o {
-				t.Errorf("AllowedOrigins[%d]: got %q, want %q", i, loaded.AllowedOrigins[i], o)
-			}
-		}
 	}
 }
 

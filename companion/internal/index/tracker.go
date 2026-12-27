@@ -49,7 +49,7 @@ func (t *TrackerIndexer) Available() bool { return t.avail }
 //   - InfixWildcard: false — no infix glob wildcard support
 //   - Regex: false         — no native regex support
 //   - PathScope: false     — Tracker is a content index, not a path-name index
-//   - Content: true        — Tracker indexes file content
+//   - Content: false       — only file names are queried (`search --files`)
 func (t *TrackerIndexer) Capabilities() protocol.Capabilities {
 	return protocol.Capabilities{
 		BooleanOps:     false,
@@ -57,7 +57,7 @@ func (t *TrackerIndexer) Capabilities() protocol.Capabilities {
 		InfixWildcard:  false,
 		Regex:          false,
 		PathScope:      false,
-		Content:        true,
+		Content:        false,
 	}
 }
 

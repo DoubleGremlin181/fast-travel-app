@@ -3,8 +3,11 @@ package index_test
 import (
 	"context"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/index"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/protocol"
@@ -12,286 +15,204 @@ import (
 )
 
 // --- WindowsSearchIndexer tests ---
-//
-// WindowsSearch queries via PowerShell ADO against the Windows Search index.
-// On Linux (CI), powershell is absent so Available()=false. All tests use a
-// fakeRunner so no real PowerShell is invoked.
-//
-// The generated PowerShell one-liner (for seed="report", limit=500):
-//
-//	$q = 'report';
-//	$conn = New-Object -ComObject ADODB.Connection;
-//	$conn.Open('Provider=Search.CollatorDSO;Extended Properties=''Application=Windows''');
-//	$sql = 'SELECT TOP 500 System.ItemPathDisplay FROM SystemIndex WHERE System.FileName LIKE ''%' + $q + '%''';
-//	$rs = $conn.Execute($sql);
-//	while (-not $rs.EOF) { Write-Output $rs.Fields.Item('System.ItemPathDisplay').Value; $rs.MoveNext() };
-//	$conn.Close()
 
-func TestWSearch_Capabilities(t *testing.T) {
-	idx := index.NewWindowsSearchIndexer(&fakeRunner{})
-	caps := idx.Capabilities()
-	if !caps.BooleanOps {
-		t.Error("BooleanOps should be true")
+func newWSearch(fr index.Runner) *index.WindowsSearchIndexer {
+	idx := index.NewWindowsSearchIndexer(fr)
+	idx.Bin = "powershell"
+	return idx
+}
+
+// script returns the PowerShell source of call i.
+func script(t *testing.T, fr *fakeRunner, i int) string {
+	t.Helper()
+	args := fr.calls[i].args
+	if len(args) != 4 || args[0] != "-NoProfile" || args[1] != "-NonInteractive" || args[2] != "-Command" {
+		t.Fatalf("args=%v", args)
 	}
-	if !caps.PrefixWildcard {
-		t.Error("PrefixWildcard should be true")
+	return args[3]
+}
+
+var charCodes = regexp.MustCompile(`\$q=\(-join \[char\[\]\]\(([0-9,]+)\)\);`)
+
+// decodeSeed recovers the text the script assigns to $q.
+func decodeSeed(t *testing.T, src string) string {
+	t.Helper()
+	m := charCodes.FindStringSubmatch(src)
+	if m == nil {
+		t.Fatalf("no char-code seed in script: %s", src)
 	}
-	if !caps.InfixWildcard {
-		t.Error("InfixWildcard should be true")
+	var units []uint16
+	for _, n := range strings.Split(m[1], ",") {
+		v, _ := strconv.Atoi(n)
+		units = append(units, uint16(v))
 	}
-	if caps.Regex {
-		t.Error("Regex should be false")
+	return string(utf16.Decode(units))
+}
+
+func TestWSearch_IdentityAndCapabilities(t *testing.T) {
+	idx := newWSearch(&fakeRunner{})
+	if idx.ID() != "wsearch" || idx.Name() != "Windows Search" {
+		t.Errorf("ID=%q Name=%q", idx.ID(), idx.Name())
 	}
-	if !caps.PathScope {
-		t.Error("PathScope should be true")
-	}
-	if !caps.Content {
-		t.Error("Content should be true")
+	want := protocol.Capabilities{BooleanOps: true, PrefixWildcard: true, InfixWildcard: true, Regex: true, PathScope: true, Content: true}
+	if got := idx.Capabilities(); got != want {
+		t.Errorf("Capabilities=%+v", got)
 	}
 }
 
-func TestWSearch_IDAndName(t *testing.T) {
-	idx := index.NewWindowsSearchIndexer(&fakeRunner{})
-	if idx.ID() != "wsearch" {
-		t.Errorf("ID=%q want wsearch", idx.ID())
-	}
-	if idx.Name() != "Windows Search" {
-		t.Errorf("Name=%q want 'Windows Search'", idx.Name())
+func TestWSearch_QueryTextNeverAppearsAsScript(t *testing.T) {
+	// Each of these would break out of a quoted PowerShell string if the text
+	// were interpolated: PowerShell treats ‘ ’ ‚ ‛ as quote characters too.
+	for _, seed := range []string{
+		"x’; Start-Process calc; ‘",
+		"a'; calc; '",
+		"$(calc)",
+		"`calc`",
+		`"; calc; "`,
+		"John’s notes",
+		"日本語 🎉",
+	} {
+		fr := &fakeRunner{}
+		ast := query.Node{Op: "phrase", Field: "name", Value: seed}
+		if _, _, err := newWSearch(fr).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+			t.Fatal(err)
+		}
+		src := script(t, fr, 0)
+		if got := decodeSeed(t, src); got != seed {
+			t.Errorf("seed round-trip: got %q want %q", got, seed)
+		}
+		// Apart from the numeric char codes, the script is the same for every seed.
+		fixed := charCodes.ReplaceAllString(src, "$$q=SEED;")
+		for _, bad := range []string{"calc", "’", "‘", "John", "日本語"} {
+			if strings.Contains(fixed, bad) {
+				t.Errorf("seed %q leaked into the script as text (%q found)", seed, bad)
+			}
+		}
 	}
 }
 
-func TestWSearch_RegexMode_DegradedNoCall(t *testing.T) {
-	// Windows Search has no native regex; must return (nil, true, nil) without
-	// issuing any runner call.
+func TestWSearch_ScriptShape(t *testing.T) {
 	fr := &fakeRunner{}
-	idx := index.NewWindowsSearchIndexer(fr)
-
-	ast, _ := query.Parse(`inv.*\.pdf`, query.ModeRegex)
-	results, degraded, err := idx.Query(context.Background(), ast, query.ModeRegex, protocol.SearchRequest{})
-	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	if !degraded {
-		t.Error("expected degraded=true for regex mode (WSearch has no native regex)")
-	}
-	if results != nil {
-		t.Errorf("expected nil results for degraded regex (contract: nil, true, nil), got %v", results)
-	}
-	if len(fr.calls) != 0 {
-		t.Errorf("expected no runner calls for regex mode, got %d", len(fr.calls))
-	}
-}
-
-func TestWSearch_SubstringMode_Command(t *testing.T) {
-	// Verify the generated powershell invocation structure.
-	dir := t.TempDir()
-	f := filepath.Join(dir, "report.pdf")
-	writeTestFile(t, f)
-
-	fr := &fakeRunner{stdouts: []string{f + "\n"}}
-	idx := index.NewWindowsSearchIndexer(fr)
-	idx.Bin = "powershell"
-
 	ast, _ := query.Parse("report", query.ModeSimple)
-	results, degraded, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
-	if err != nil {
-		t.Fatalf("Query: %v", err)
+	if _, _, err := newWSearch(fr).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+		t.Fatal(err)
 	}
-	if degraded {
-		t.Error("expected degraded=false for substring mode")
-	}
-	if len(results) != 1 {
-		t.Fatalf("got %d results, want 1", len(results))
-	}
-	if results[0].Path != f {
-		t.Errorf("path=%q want %q", results[0].Path, f)
-	}
-	if len(fr.calls) != 1 {
-		t.Fatalf("expected 1 runner call, got %d", len(fr.calls))
-	}
-
-	call := fr.calls[0]
-	if call.name != "powershell" {
-		t.Errorf("binary=%q want powershell", call.name)
-	}
-	if !argsContain(call.args, "-NoProfile") {
-		t.Error("expected -NoProfile flag")
-	}
-	if !argsContain(call.args, "-NonInteractive") {
-		t.Error("expected -NonInteractive flag")
-	}
-	cmdIdx := argIndex(call.args, "-Command")
-	if cmdIdx < 0 {
-		t.Fatal("expected -Command flag")
-	}
-	if cmdIdx+1 >= len(call.args) {
-		t.Fatal("-Command must be followed by the script argument")
-	}
-	script := call.args[cmdIdx+1]
-	if !strings.Contains(script, "ADODB.Connection") {
-		t.Error("script must reference ADODB.Connection")
-	}
-	if !strings.Contains(script, "SystemIndex") {
-		t.Error("script must query SystemIndex")
-	}
-	if !strings.Contains(script, "report") {
-		t.Error("script must embed the seed 'report'")
-	}
-	if !strings.Contains(script, "500") {
-		t.Error("script must embed limit 500")
-	}
-	if !strings.Contains(script, "System.ItemPathDisplay") {
-		t.Error("script must select System.ItemPathDisplay")
-	}
-	if !strings.Contains(script, "Write-Output") {
-		t.Error("script must emit results via Write-Output")
+	src := script(t, fr, 0)
+	for _, want := range []string{
+		"[Console]::OutputEncoding=[Text.Encoding]::UTF8",
+		"SELECT TOP 500 System.ItemUrl, System.ItemPathDisplay FROM SystemIndex",
+		"SCOPE='file:'",
+		"System.FileName LIKE '%$l%'",
+		"ORDER BY System.DateModified DESC",
+		`.Replace('[','[[]').Replace('%','[%]').Replace('_','[_]').Replace("'","''")`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("script missing %q:\n%s", want, src)
+		}
 	}
 }
 
-func TestWSearch_BuildCommand_SQLEscape(t *testing.T) {
-	// A seed with a single-quote must not cause SQL injection in the generated script.
-	fr := &fakeRunner{stdouts: []string{""}}
-	idx := index.NewWindowsSearchIndexer(fr)
-	idx.Bin = "powershell"
-
-	ast, _ := query.Parse("O'Brien", query.ModeSimple)
-	_, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
-	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	if len(fr.calls) != 1 {
-		t.Fatalf("expected 1 runner call, got %d", len(fr.calls))
-	}
-	script := fr.calls[0].args[len(fr.calls[0].args)-1]
-	// The raw seed "O'Brien" must not appear as a bare unescaped single-quote
-	// in a position that could break the SQL string literal.
-	// The escaped form should use doubled single-quotes ('' at each layer).
-	if strings.Contains(script, "$q = 'O'Brien'") {
-		t.Error("seed single-quote must be escaped; unescaped form found in $q assignment")
-	}
-	// For "O'Brien": layer-1 SQL escape gives O''Brien; layer-2 PS escape doubles
-	// each of those quotes giving O''''Brien. The four-quote sequence '''' must
-	// appear in the generated script.
-	if !strings.Contains(script, "''''") {
-		t.Error("expected four-quote escaped form ('''' ) in generated script for single-quote input")
-	}
-}
-
-func TestWSearch_MissingPathsSkipped(t *testing.T) {
+func TestWSearch_RowsUseTheRealPathAndFallBackToDisplayPath(t *testing.T) {
 	dir := t.TempDir()
-	real := filepath.Join(dir, "exists.txt")
+	real := filepath.Join(dir, "bericht.txt")
 	writeTestFile(t, real)
+	// Row 1: the URL is the real location, the display path is localised and
+	// does not exist. Row 2: only the display path resolves.
+	other := filepath.Join(dir, "second.txt")
+	writeTestFile(t, other)
+	out := "file:" + real + "\t" + filepath.Join(dir, "Benutzer", "bericht.txt") + "\r\n" +
+		"file:" + filepath.Join(dir, "nope", "second.txt") + "\t" + other + "\r\n"
 
-	// Simulate a stale Windows path mixed with the real Linux temp path.
-	stdout := real + "\nC:\\Windows\\stale_wsearch_entry_99.txt\n"
-	fr := &fakeRunner{stdouts: []string{stdout}}
-	idx := index.NewWindowsSearchIndexer(fr)
-	idx.Bin = "powershell"
-
-	ast, _ := query.Parse("exists", query.ModeSimple)
-	results, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
+	fr := &fakeRunner{stdouts: []string{out}}
+	ast, _ := query.Parse("x", query.ModeSimple)
+	got, _, err := newWSearch(fr).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
 	if err != nil {
-		t.Fatalf("Query: %v", err)
+		t.Fatal(err)
 	}
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result (stale entry skipped), got %d", len(results))
+	var paths []string
+	for _, r := range got {
+		paths = append(paths, r.Path)
 	}
-	if results[0].Path != real {
-		t.Errorf("path=%q want %q", results[0].Path, real)
+	if strings.Join(paths, ",") != real+","+other {
+		t.Errorf("paths=%v want %v", paths, []string{real, other})
 	}
 }
 
-func TestWSearch_ORQuery_TwoInvocations(t *testing.T) {
+func TestWSearch_PathScopedTermsAreNotUsedAsNameSeed(t *testing.T) {
+	fr := &fakeRunner{}
+	ast, _ := query.Parse("path:projects report", query.ModeSimple)
+	if _, _, err := newWSearch(fr).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := decodeSeed(t, script(t, fr, 0)); got != "report" {
+		t.Errorf("seed=%q want report (\"projects\" is longer but need not be in the file name)", got)
+	}
+}
+
+func TestWSearch_RegexIsServedFromLiteralSeeds(t *testing.T) {
+	fr := &fakeRunner{}
+	ast, _ := query.Parse(`invoice-\d{4}`, query.ModeRegex)
+	_, degraded, err := newWSearch(fr).Query(context.Background(), ast, query.ModeRegex, protocol.SearchRequest{})
+	if err != nil || !degraded {
+		t.Fatalf("err=%v degraded=%v want nil, true", err, degraded)
+	}
+	if len(fr.calls) != 1 || decodeSeed(t, script(t, fr, 0)) != "invoice-" {
+		t.Errorf("want one name query seeded with the literal run")
+	}
+
+	// No usable literal: nothing to ask the index.
+	fr2 := &fakeRunner{}
+	ast, _ = query.Parse(`^\d+$`, query.ModeRegex)
+	got, degraded, err := newWSearch(fr2).Query(context.Background(), ast, query.ModeRegex, protocol.SearchRequest{})
+	if err != nil || !degraded || got == nil || len(got) != 0 || len(fr2.calls) != 0 {
+		t.Errorf("broad regex: got=%v degraded=%v calls=%d err=%v", got, degraded, len(fr2.calls), err)
+	}
+}
+
+func TestWSearch_ContentQueryOnlyWhenRequested(t *testing.T) {
 	dir := t.TempDir()
-	f1 := filepath.Join(dir, "doc1.txt")
-	f2 := filepath.Join(dir, "doc2.txt")
-	writeTestFile(t, f1)
-	writeTestFile(t, f2)
+	byName := filepath.Join(dir, "budget.xlsx")
+	byContent := filepath.Join(dir, "notes.txt")
+	writeTestFile(t, byName)
+	writeTestFile(t, byContent)
 
-	fr := &fakeRunner{stdouts: []string{f1 + "\n", f2 + "\n"}}
-	idx := index.NewWindowsSearchIndexer(fr)
-	idx.Bin = "powershell"
-
-	ast, _ := query.Parse("doc1 | doc2", query.ModeSimple)
-	results, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
+	fr := &fakeRunner{stdouts: []string{byName + "\n", byContent + "\n" + byName + "\n"}}
+	req := protocol.SearchRequest{}
+	req.Filters.Content = true
+	ast, _ := query.Parse("budget", query.ModeSimple)
+	got, _, err := newWSearch(fr).Query(context.Background(), ast, query.ModeSimple, req)
 	if err != nil {
-		t.Fatalf("Query: %v", err)
+		t.Fatal(err)
+	}
+	if len(fr.calls) != 2 || !strings.Contains(script(t, fr, 1), `CONTAINS('""$l""')`) {
+		t.Fatalf("want a name query then a CONTAINS query, got %d calls", len(fr.calls))
+	}
+	if len(got) != 2 || got[0].MatchedContent || !got[1].MatchedContent || got[1].Path != byContent {
+		t.Errorf("results=%+v want name hit unflagged, content hit flagged", got)
+	}
+
+	fr2 := &fakeRunner{}
+	if _, _, err := newWSearch(fr2).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fr2.calls) != 1 {
+		t.Errorf("content must not be queried unless requested (calls=%d)", len(fr2.calls))
+	}
+}
+
+func TestWSearch_ORBranchesAndPureNegation(t *testing.T) {
+	fr := &fakeRunner{}
+	ast, _ := query.Parse("alpha OR beta", query.ModeSimple)
+	if _, _, err := newWSearch(fr).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+		t.Fatal(err)
 	}
 	if len(fr.calls) != 2 {
-		t.Fatalf("expected 2 runner calls (one per OR branch), got %d", len(fr.calls))
+		t.Errorf("calls=%d want one per OR branch", len(fr.calls))
 	}
-	if len(results) != 2 {
-		t.Fatalf("expected 2 results (union), got %d", len(results))
-	}
-}
-
-func TestWSearch_DeduplicatePaths(t *testing.T) {
-	dir := t.TempDir()
-	f := filepath.Join(dir, "dup.txt")
-	writeTestFile(t, f)
-
-	fr := &fakeRunner{stdouts: []string{f + "\n", f + "\n"}}
-	idx := index.NewWindowsSearchIndexer(fr)
-	idx.Bin = "powershell"
-
-	ast, _ := query.Parse("dup | dup", query.ModeSimple)
-	results, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
-	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	if len(results) != 1 {
-		t.Fatalf("expected 1 deduplicated result, got %d", len(results))
-	}
-}
-
-func TestWSearch_PureNegation_NoCall(t *testing.T) {
-	fr := &fakeRunner{}
-	idx := index.NewWindowsSearchIndexer(fr)
-
-	ast, _ := query.Parse("-foo", query.ModeSimple)
-	results, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
-	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	if len(fr.calls) != 0 {
-		t.Errorf("expected no runner calls for pure-negation branch, got %d", len(fr.calls))
-	}
-	if len(results) != 0 {
-		t.Errorf("expected 0 results, got %d", len(results))
-	}
-}
-
-func TestWSearch_ResultsNeverNil(t *testing.T) {
-	fr := &fakeRunner{stdouts: []string{""}}
-	idx := index.NewWindowsSearchIndexer(fr)
-	idx.Bin = "powershell"
-
-	ast, _ := query.Parse("anything", query.ModeSimple)
-	results, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
-	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	if results == nil {
-		t.Error("results must never be nil")
-	}
-}
-
-func TestWSearch_BlankLinesIgnored(t *testing.T) {
-	dir := t.TempDir()
-	f := filepath.Join(dir, "note.txt")
-	writeTestFile(t, f)
-
-	stdout := "\n  \n" + f + "\n\n"
-	fr := &fakeRunner{stdouts: []string{stdout}}
-	idx := index.NewWindowsSearchIndexer(fr)
-	idx.Bin = "powershell"
-
-	ast, _ := query.Parse("note", query.ModeSimple)
-	results, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
-	if err != nil {
-		t.Fatalf("Query: %v", err)
-	}
-	if len(results) != 1 {
-		t.Fatalf("expected 1 result, got %d", len(results))
+	fr2 := &fakeRunner{}
+	neg := query.Node{Op: "not", Node: &query.Node{Op: "term", Field: "name", Value: "x"}}
+	got, _, err := newWSearch(fr2).Query(context.Background(), neg, query.ModeSimple, protocol.SearchRequest{})
+	if err != nil || got == nil || len(fr2.calls) != 0 {
+		t.Errorf("pure negation: got=%v calls=%d err=%v", got, len(fr2.calls), err)
 	}
 }

@@ -21,6 +21,7 @@ import {
   getLastOpenPath,
   getOpenCallCount,
   getSearchCallCount,
+  STUB_PAIRING_CODE,
 } from "./local-search-stub";
 
 const SCREENSHOTS = path.resolve(__dirname, "screenshots");
@@ -66,39 +67,32 @@ test("Step A: pair companion and enable local search", async ({ context, extensi
 
   await page.goto(`chrome-extension://${extensionId}/options/options.html#/local-search`);
 
-  // Wait for the screen to finish loading (spinner → status card).
-  // discover() will hit 127.0.0.1:7333 — our stub. Paired=false on first call.
+  // The screen probes 127.0.0.1:7333 — our stub — and asks for its pairing code.
   await expect(
-    page.locator(".status", { hasText: "Companion detected" }),
+    page.locator(".status", { hasText: "Companion found" }),
   ).toBeVisible({ timeout: 15_000 });
 
   await page.screenshot({ path: `${SCREENSHOTS}/local-search-a1-detected.png` });
 
-  // Click "Pair now".
-  const pairBtn = page.getByRole("button", { name: "Pair now" });
-  await expect(pairBtn).toBeVisible({ timeout: 5_000 });
-  await pairBtn.click();
+  // A wrong code is rejected with an explanation and nothing is stored.
+  await page.locator("#ls-pair-code").fill("000000");
+  await page.getByRole("button", { name: "Pair", exact: true }).click();
+  await expect(page.locator(".ls-pair-error")).toContainText("doesn't match", { timeout: 5_000 });
 
-  // After pairing, loadAndRender() re-runs discover(). The stub now returns
-  // paired:true and the token is in prefs → status "Connected ✓".
+  // The code from the companion's setup page pairs.
+  await page.locator("#ls-pair-code").fill(STUB_PAIRING_CODE);
+  await page.getByRole("button", { name: "Pair", exact: true }).click();
+
   await expect(
     page.locator(".status.success", { hasText: "Connected" }),
   ).toBeVisible({ timeout: 15_000 });
 
   await page.screenshot({ path: `${SCREENSHOTS}/local-search-a2-connected.png` });
 
-  // Enable local search via the toggle switch label (the <input> checkbox is
-  // hidden with CSS; click the wrapping <label class="toggle-switch"> instead).
-  const toggleLabel = page.locator("label.toggle-switch:has(#ls-enable)");
-  await expect(toggleLabel).toBeVisible({ timeout: 5_000 });
-
-  // Verify the underlying checkbox is enabled but not yet checked.
+  // Pairing switches the feature on; the toggle reflects that and can turn it off.
   const enableChk = page.locator("#ls-enable");
   await expect(enableChk).toBeEnabled({ timeout: 5_000 });
-  await expect(enableChk).not.toBeChecked();
-
-  await toggleLabel.click();
-  await expect(enableChk).toBeChecked({ timeout: 3_000 });
+  await expect(enableChk).toBeChecked();
 
   await page.screenshot({ path: `${SCREENSHOTS}/local-search-a3-enabled.png` });
 
@@ -148,7 +142,7 @@ test("Step B: type 's report' in newtab and verify results render", async ({ con
   // Footer shows result count.
   const footer = page.locator("#ls-footer");
   await expect(footer).toBeVisible();
-  await expect(footer).toContainText("3 results");
+  await expect(footer).toContainText("Showing all 3 files");
 
   await page.screenshot({ path: `${SCREENSHOTS}/local-search-b1-results.png` });
   await page.close();

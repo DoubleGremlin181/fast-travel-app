@@ -1,467 +1,218 @@
-package pairing_test
+package pairing
 
 import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/pairing"
 )
 
-// helper: New with the real clock, fatal on error.
-func newManager(t *testing.T, configDir string, allowedOrigins []string) *pairing.Manager {
+const (
+	chromeExt  = "chrome-extension://abcdefghijklmnopabcdefghijklmnop"
+	firefoxExt = "moz-extension://3f1c2a9e-0000-4000-8000-123456789abc"
+)
+
+type clock struct{ t time.Time }
+
+func (c *clock) now() time.Time { return c.t }
+
+func newManager(t *testing.T) (*Manager, *clock, string) {
 	t.Helper()
-	m, err := pairing.New(configDir, allowedOrigins)
-	if err != nil {
-		t.Fatalf("pairing.New: %v", err)
-	}
-	return m
-}
-
-// ---------------------------------------------------------------------------
-// Token properties
-// ---------------------------------------------------------------------------
-
-func TestTokenUniqueness(t *testing.T) {
-	dir1 := t.TempDir()
-	dir2 := t.TempDir()
-
-	m1 := newManager(t, dir1, nil)
-	m1.OpenPairingWindow(time.Minute)
-	tok1, err := m1.Pair("chrome-extension://aaa", "Browser A")
-	if err != nil {
-		t.Fatalf("m1.Pair: %v", err)
-	}
-
-	m2 := newManager(t, dir2, nil)
-	m2.OpenPairingWindow(time.Minute)
-	tok2, err := m2.Pair("chrome-extension://aaa", "Browser A")
-	if err != nil {
-		t.Fatalf("m2.Pair: %v", err)
-	}
-
-	if tok1 == tok2 {
-		t.Errorf("tokens must be unique across managers, both = %q", tok1)
-	}
-}
-
-func TestTokenStabilityWithinManager(t *testing.T) {
 	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	origin := "chrome-extension://abc"
-
-	tok1, err := m.Pair(origin, "Browser A")
+	c := &clock{t: time.Unix(1_700_000_000, 0)}
+	m, err := NewWithClock(dir, c.now)
 	if err != nil {
-		t.Fatalf("first Pair: %v", err)
+		t.Fatal(err)
 	}
-	if tok1 == "" {
-		t.Fatal("expected non-empty token")
-	}
-
-	// Re-open window and pair same origin again — must reuse token (idempotent).
-	m.OpenPairingWindow(time.Minute)
-	tok2, err := m.Pair(origin, "Browser A")
-	if err != nil {
-		t.Fatalf("second Pair: %v", err)
-	}
-	if tok1 != tok2 {
-		t.Errorf("token must be stable within a Manager: got %q then %q", tok1, tok2)
-	}
+	return m, c, dir
 }
 
-func TestTokenFormat(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	tok, _ := m.Pair("origin", "name")
-
-	// 32 bytes → 64 hex chars.
-	if len(tok) != 64 {
-		t.Errorf("expected 64-char hex token (256-bit), got len=%d: %q", len(tok), tok)
+func open(t *testing.T, m *Manager) string {
+	t.Helper()
+	code, _, err := m.OpenPairingWindow(5 * time.Minute)
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, c := range tok {
-		if !('0' <= c && c <= '9') && !('a' <= c && c <= 'f') {
-			t.Errorf("token contains non-lowercase-hex character %q", c)
-			break
+	return code
+}
+
+func TestIsExtensionOrigin(t *testing.T) {
+	for origin, want := range map[string]bool{
+		chromeExt:                 true,
+		firefoxExt:                true,
+		"":                        false,
+		"null":                    false,
+		"https://evil.example":    false,
+		"http://127.0.0.1:7333":   false,
+		"chrome-extension://":     false,
+		"xchrome-extension://abc": false,
+	} {
+		if got := IsExtensionOrigin(origin); got != want {
+			t.Errorf("IsExtensionOrigin(%q)=%v want %v", origin, got, want)
 		}
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Pairing window
-// ---------------------------------------------------------------------------
+func TestPair_RequiresOpenWindowCodeAndExtensionOrigin(t *testing.T) {
+	m, _, _ := newManager(t)
 
-func TestPairFailsWhenWindowClosed(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	// Window never opened; no allowlist.
-	_, err := m.Pair("chrome-extension://unknown", "Browser A")
-	if !errors.Is(err, pairing.ErrPairingClosed) {
-		t.Fatalf("expected ErrPairingClosed, got %v", err)
+	if _, err := m.Pair(chromeExt, "c", "000000"); !errors.Is(err, ErrPairingClosed) {
+		t.Errorf("closed window: err=%v want ErrPairingClosed", err)
 	}
-	if m.Paired() {
-		t.Error("must not be paired after failed Pair")
-	}
-}
 
-func TestPairSucceedsWhenWindowOpen(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
+	code := open(t, m)
+	if len(code) != 6 {
+		t.Fatalf("code=%q want 6 digits", code)
+	}
+	for _, origin := range []string{"", "https://evil.example", "http://evil.example:7333"} {
+		if _, err := m.Pair(origin, "c", code); !errors.Is(err, ErrBadOrigin) {
+			t.Errorf("origin %q: err=%v want ErrBadOrigin", origin, err)
+		}
+	}
+	if _, err := m.Pair(chromeExt, "c", "not-it"); !errors.Is(err, ErrBadCode) {
+		t.Errorf("wrong code: err=%v want ErrBadCode", err)
+	}
 	if !m.PairingOpen() {
-		t.Fatal("expected pairing window to be open")
+		t.Fatal("one wrong code must not close the window")
 	}
 
-	tok, err := m.Pair("chrome-extension://any", "Browser A")
-	if err != nil {
-		t.Fatalf("Pair: %v", err)
-	}
-	if tok == "" {
-		t.Error("expected non-empty token")
-	}
-	if !m.Paired() {
-		t.Error("must be paired after successful Pair")
+	token, err := m.Pair(chromeExt, "Chrome", code)
+	if err != nil || len(token) != 64 {
+		t.Fatalf("Pair: token=%q err=%v", token, err)
 	}
 	if m.PairingOpen() {
-		t.Error("pairing window must close after successful Pair")
+		t.Error("window must close after a successful pairing")
+	}
+	if _, err := m.Pair(firefoxExt, "f", code); !errors.Is(err, ErrPairingClosed) {
+		t.Errorf("code reuse: err=%v want ErrPairingClosed", err)
 	}
 }
 
-func TestPairingWindowAutoExpiresInjectableClock(t *testing.T) {
-	dir := t.TempDir()
-	now := time.Now()
-	m, err := pairing.NewWithClock(dir, nil, func() time.Time { return now })
-	if err != nil {
-		t.Fatalf("NewWithClock: %v", err)
+func TestPair_WindowClosesAfterTooManyWrongCodes(t *testing.T) {
+	m, _, _ := newManager(t)
+	code := open(t, m)
+	for i := 0; i < maxCodeAttempts; i++ {
+		if _, err := m.Pair(chromeExt, "c", "xxxxxx"); !errors.Is(err, ErrBadCode) {
+			t.Fatalf("attempt %d: err=%v", i, err)
+		}
 	}
-
-	m.OpenPairingWindow(5 * time.Minute)
-	if !m.PairingOpen() {
-		t.Fatal("expected pairing window open immediately after OpenPairingWindow")
+	if _, err := m.Pair(chromeExt, "c", code); !errors.Is(err, ErrPairingClosed) {
+		t.Errorf("after lockout: err=%v want ErrPairingClosed even with the right code", err)
 	}
+}
 
-	// Advance clock past expiry.
-	now = now.Add(6 * time.Minute)
+func TestPairingWindow_ExpiresAndKeepsCodeWhileOpen(t *testing.T) {
+	m, c, _ := newManager(t)
+	code := open(t, m)
+	if again := open(t, m); again != code {
+		t.Errorf("reopening an open window changed the code: %q → %q", code, again)
+	}
+	c.t = c.t.Add(6 * time.Minute)
 	if m.PairingOpen() {
-		t.Error("expected pairing window closed after clock advances past expiry")
+		t.Error("window should have expired")
 	}
-
-	_, err = m.Pair("chrome-extension://x", "Browser")
-	if !errors.Is(err, pairing.ErrPairingClosed) {
-		t.Errorf("expected ErrPairingClosed after window expiry, got %v", err)
+	if _, err := m.Pair(chromeExt, "c", code); !errors.Is(err, ErrPairingClosed) {
+		t.Errorf("expired: err=%v", err)
 	}
-}
-
-func TestClosePairingWindowManually(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Hour)
-	m.ClosePairingWindow()
-
-	if m.PairingOpen() {
-		t.Error("expected window closed after ClosePairingWindow")
-	}
-	_, err := m.Pair("chrome-extension://x", "Browser")
-	if !errors.Is(err, pairing.ErrPairingClosed) {
-		t.Errorf("expected ErrPairingClosed, got %v", err)
+	if fresh := open(t, m); fresh == code {
+		t.Error("a new window must get a new code")
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Origin allowlist auto-pair
-// ---------------------------------------------------------------------------
-
-func TestAllowlistOriginPairsWithoutWindow(t *testing.T) {
-	dir := t.TempDir()
-	allowed := "chrome-extension://abc123"
-	m := newManager(t, dir, []string{allowed})
-	// Window closed; origin is allowlisted → should succeed.
-	tok, err := m.Pair(allowed, "Browser A")
+func TestTokensArePerClientAndRevocable(t *testing.T) {
+	m, _, dir := newManager(t)
+	chromeTok, err := m.Pair(chromeExt, "Chrome", open(t, m))
 	if err != nil {
-		t.Fatalf("Pair with allowlisted origin: %v", err)
+		t.Fatal(err)
 	}
-	if tok == "" {
-		t.Error("expected non-empty token")
+	firefoxTok, err := m.Pair(firefoxExt, "Firefox", open(t, m))
+	if err != nil {
+		t.Fatal(err)
 	}
-	if !m.Paired() {
-		t.Error("must be paired after successful auto-pair")
+	if chromeTok == firefoxTok {
+		t.Fatal("each client must get its own token")
 	}
-	// End-to-end: allowlist-pair → authorize must work.
-	if !m.Authorize(allowed, tok) {
-		t.Error("expected Authorize true for allowlisted origin after pairing")
+	if !m.Authorize(chromeExt, chromeTok) || !m.Authorize(firefoxExt, firefoxTok) {
+		t.Fatal("own tokens must authorize")
+	}
+	for _, tc := range []struct{ origin, token string }{
+		{chromeExt, firefoxTok}, {firefoxExt, chromeTok}, {"", chromeTok}, {chromeExt, ""}, {"https://evil.example", chromeTok},
+	} {
+		if m.Authorize(tc.origin, tc.token) {
+			t.Errorf("Authorize(%q, …) must be false", tc.origin)
+		}
+	}
+
+	// Persisted with tight permissions, and survives a restart.
+	info, err := os.Stat(filepath.Join(dir, stateFile))
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("state file: %v mode=%v", err, info.Mode().Perm())
+	}
+	m2, err := New(dir)
+	if err != nil || !m2.Authorize(chromeExt, chromeTok) {
+		t.Fatalf("reload lost the pairing: %v", err)
+	}
+
+	if err := m.Revoke(chromeExt); err != nil {
+		t.Fatal(err)
+	}
+	if m.Authorize(chromeExt, chromeTok) {
+		t.Error("revoked client still authorized")
+	}
+	if !m.Authorize(firefoxExt, firefoxTok) {
+		t.Error("revoking one client must not affect the other")
+	}
+	if cs := m.Clients(); len(cs) != 1 || cs[0].Origin != firefoxExt || cs[0].Token != "" {
+		t.Errorf("Clients()=%+v want only Firefox, without its token", cs)
+	}
+
+	// Pairing again replaces the token.
+	newTok, err := m.Pair(firefoxExt, "Firefox", open(t, m))
+	if err != nil || newTok == firefoxTok {
+		t.Fatalf("re-pair: token reused or err=%v", err)
+	}
+	if m.Authorize(firefoxExt, firefoxTok) {
+		t.Error("old token must stop working after re-pairing")
 	}
 }
 
-func TestUnknownOriginFailsWithAllowlistPresent(t *testing.T) {
+func TestProof(t *testing.T) {
+	m, _, _ := newManager(t)
+	token, err := m.Pair(chromeExt, "c", open(t, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mac := hmac.New(sha256.New, []byte(token))
+	mac.Write([]byte("nonce-1"))
+	if got, want := m.Proof(chromeExt, "nonce-1"), hex.EncodeToString(mac.Sum(nil)); got != want {
+		t.Errorf("Proof=%q want %q", got, want)
+	}
+	if m.Proof(firefoxExt, "nonce-1") != "" || m.Proof(chromeExt, "") != "" {
+		t.Error("no proof for an unpaired origin or an empty nonce")
+	}
+}
+
+func TestLoad_IgnoresOldFormatAndNonExtensionEntries(t *testing.T) {
 	dir := t.TempDir()
-	m := newManager(t, dir, []string{"chrome-extension://abc123"})
-	_, err := m.Pair("chrome-extension://other", "Browser B")
-	if !errors.Is(err, pairing.ErrPairingClosed) {
-		t.Errorf("expected ErrPairingClosed for unknown origin, got %v", err)
+	old := `{"token":"abc","allowedOrigins":["","https://evil.example"],"clientName":"x"}`
+	if err := os.WriteFile(filepath.Join(dir, stateFile), []byte(old), 0600); err != nil {
+		t.Fatal(err)
 	}
-}
-
-// ---------------------------------------------------------------------------
-// Authorize
-// ---------------------------------------------------------------------------
-
-func TestAuthorizeCorrectTokenAndOrigin(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	origin := "chrome-extension://abc"
-	tok, err := m.Pair(origin, "Browser A")
-	if err != nil {
-		t.Fatalf("Pair: %v", err)
-	}
-	if !m.Authorize(origin, tok) {
-		t.Error("expected Authorize true for correct token+origin")
-	}
-}
-
-func TestAuthorizeWrongToken(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	origin := "chrome-extension://abc"
-	_, err := m.Pair(origin, "Browser A")
-	if err != nil {
-		t.Fatalf("Pair: %v", err)
-	}
-	if m.Authorize(origin, "wrongtoken") {
-		t.Error("expected Authorize false for wrong token")
-	}
-}
-
-func TestAuthorizeWrongOrigin(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	tok, err := m.Pair("chrome-extension://abc", "Browser A")
-	if err != nil {
-		t.Fatalf("Pair: %v", err)
-	}
-	if m.Authorize("chrome-extension://other", tok) {
-		t.Error("expected Authorize false for wrong origin")
-	}
-}
-
-func TestAuthorizeWhenUnpaired(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	if m.Authorize("chrome-extension://abc", "sometoken") {
-		t.Error("expected Authorize false when unpaired")
-	}
-}
-
-func TestAuthorizeMultipleOriginsSameToken(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-
-	origin1 := "chrome-extension://aaa"
-	origin2 := "chrome-extension://bbb"
-
-	m.OpenPairingWindow(time.Hour)
-	tok1, err := m.Pair(origin1, "Browser A")
-	if err != nil {
-		t.Fatalf("Pair origin1: %v", err)
+	m, err := New(dir)
+	if err != nil || m.Paired() {
+		t.Fatalf("old format must load as unpaired: paired=%v err=%v", m.Paired(), err)
 	}
 
-	// Re-open window to allow second pairing.
-	m.OpenPairingWindow(time.Hour)
-	tok2, err := m.Pair(origin2, "Browser B")
-	if err != nil {
-		t.Fatalf("Pair origin2: %v", err)
+	mixed := `{"clients":[{"origin":"https://evil.example","token":"t"},{"origin":"` + chromeExt + `","token":"good"}]}`
+	if err := os.WriteFile(filepath.Join(dir, stateFile), []byte(mixed), 0600); err != nil {
+		t.Fatal(err)
 	}
-
-	if tok1 != tok2 {
-		t.Errorf("expected same token for both origins: got %q and %q", tok1, tok2)
-	}
-	if !m.Authorize(origin1, tok1) {
-		t.Error("origin1 must be authorized")
-	}
-	if !m.Authorize(origin2, tok1) {
-		t.Error("origin2 must be authorized")
-	}
-}
-
-// Verify that Authorize uses constant-time comparison (call it with empty vs
-// non-empty token to exercise the code path; timing is not measured here).
-func TestAuthorizeConstantTimeCompareIsUsed(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	origin := "chrome-extension://abc"
-	tok, _ := m.Pair(origin, "Browser A")
-
-	// Empty string must not panic and must return false.
-	if m.Authorize(origin, "") {
-		t.Error("expected Authorize false for empty token")
-	}
-	// Correct token must still pass.
-	if !m.Authorize(origin, tok) {
-		t.Error("expected Authorize true for correct token")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Persistence
-// ---------------------------------------------------------------------------
-
-func TestPersistenceRoundTrip(t *testing.T) {
-	dir := t.TempDir()
-	origin := "chrome-extension://abc"
-
-	m1 := newManager(t, dir, nil)
-	m1.OpenPairingWindow(time.Minute)
-	tok, err := m1.Pair(origin, "Browser A")
-	if err != nil {
-		t.Fatalf("Pair: %v", err)
-	}
-
-	// Load a fresh Manager from the same dir.
-	m2, err := pairing.New(dir, nil)
-	if err != nil {
-		t.Fatalf("New (reload): %v", err)
-	}
-	if !m2.Paired() {
-		t.Error("expected Paired() true after reload")
-	}
-	if !m2.Authorize(origin, tok) {
-		t.Error("expected Authorize to succeed after reload")
-	}
-}
-
-func TestPersistenceFileMode(t *testing.T) {
-	// Use a subdirectory that does not yet exist so that save() creates it via
-	// MkdirAll and we can verify the permissions our code sets, not the OS default.
-	dir := filepath.Join(t.TempDir(), "configdir")
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	_, err := m.Pair("chrome-extension://abc", "Browser A")
-	if err != nil {
-		t.Fatalf("Pair: %v", err)
-	}
-
-	// File must be 0600.
-	info, err := os.Stat(filepath.Join(dir, "pairing.json"))
-	if err != nil {
-		t.Fatalf("stat pairing.json: %v", err)
-	}
-	if mode := info.Mode().Perm(); mode != 0600 {
-		t.Errorf("expected file mode 0600, got %04o", mode)
-	}
-
-	// Config dir must be 0700.
-	dirInfo, err := os.Stat(dir)
-	if err != nil {
-		t.Fatalf("stat config dir: %v", err)
-	}
-	if mode := dirInfo.Mode().Perm(); mode != 0700 {
-		t.Errorf("expected dir mode 0700, got %04o", mode)
-	}
-}
-
-func TestMalformedFileTreatedAsUnpaired(t *testing.T) {
-	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "pairing.json"), []byte("not-json{{{{"), 0600); err != nil {
-		t.Fatalf("WriteFile: %v", err)
-	}
-	m, err := pairing.New(dir, nil)
-	if err != nil {
-		t.Fatalf("New with malformed file must not error: %v", err)
-	}
-	if m.Paired() {
-		t.Error("expected unpaired after malformed file")
-	}
-}
-
-func TestMissingFileTreatedAsUnpaired(t *testing.T) {
-	dir := t.TempDir()
-	m, err := pairing.New(dir, nil)
-	if err != nil {
-		t.Fatalf("New with missing file must not error: %v", err)
-	}
-	if m.Paired() {
-		t.Error("expected unpaired when file missing")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Unpair
-// ---------------------------------------------------------------------------
-
-func TestUnpairClearsStateAndRemovesFile(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	m.OpenPairingWindow(time.Minute)
-	tok, err := m.Pair("chrome-extension://abc", "Browser A")
-	if err != nil {
-		t.Fatalf("Pair: %v", err)
-	}
-
-	if err := m.Unpair(); err != nil {
-		t.Fatalf("Unpair: %v", err)
-	}
-	if m.Paired() {
-		t.Error("expected unpaired after Unpair")
-	}
-	if m.Authorize("chrome-extension://abc", tok) {
-		t.Error("expected Authorize false after Unpair")
-	}
-	_, err = os.Stat(filepath.Join(dir, "pairing.json"))
-	if !os.IsNotExist(err) {
-		t.Errorf("expected pairing.json removed after Unpair, stat returned: %v", err)
-	}
-}
-
-func TestUnpairIdempotent(t *testing.T) {
-	dir := t.TempDir()
-	m := newManager(t, dir, nil)
-	// Unpair when already unpaired must not error.
-	if err := m.Unpair(); err != nil {
-		t.Errorf("Unpair on unpaired Manager must not error: %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Rollback on save failure
-// ---------------------------------------------------------------------------
-
-// TestPairRollsBackStateOnSaveFailure verifies that a Pair call that succeeds
-// in-memory but fails to persist leaves the Manager exactly as it was before
-// the call: the pairing window is not consumed and Paired() remains false.
-//
-// The save failure is forced by pre-creating pairing.json as a directory so
-// that os.WriteFile returns an error (is a directory).
-func TestPairRollsBackStateOnSaveFailure(t *testing.T) {
-	dir := t.TempDir()
-	m, err := pairing.NewWithClock(dir, nil, time.Now)
-	if err != nil {
-		t.Fatalf("NewWithClock: %v", err)
-	}
-	m.OpenPairingWindow(time.Minute)
-
-	// Pre-create pairing.json as a directory so WriteFile will fail.
-	pairingPath := filepath.Join(dir, "pairing.json")
-	if err := os.Mkdir(pairingPath, 0700); err != nil {
-		t.Fatalf("setup mkdir pairing.json: %v", err)
-	}
-
-	_, pairErr := m.Pair("chrome-extension://abc", "Browser A")
-	if pairErr == nil {
-		t.Fatal("expected Pair to return an error when save fails")
-	}
-
-	// Pairing window must NOT have been consumed — state rolled back.
-	if !m.PairingOpen() {
-		t.Error("PairingOpen() must still be true after save failure (window not consumed)")
-	}
-	// Token must NOT have been set — no in-memory token without persistence.
-	if m.Paired() {
-		t.Error("Paired() must be false after save failure (rollback)")
+	m, err = New(dir)
+	if err != nil || !m.Authorize(chromeExt, "good") || m.Authorize("https://evil.example", "t") {
+		t.Fatalf("mixed file: extension entry must load, web origin must not (err=%v)", err)
 	}
 }

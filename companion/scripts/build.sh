@@ -46,7 +46,9 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o 
 
 # windows/amd64
 echo "  -> windows/amd64"
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/fast-travel-companion-windows-amd64.exe "$PKG"
+# -H windowsgui: no console window. The companion is a background program; as
+# a console program it would open a terminal that kills it when closed.
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS -H windowsgui" -o dist/fast-travel-companion-windows-amd64.exe "$PKG"
 
 # macOS: one universal binary holding both architectures, so users never have
 # to pick. The Go linker ad-hoc signs each slice, which Apple Silicon requires.

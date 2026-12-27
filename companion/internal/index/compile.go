@@ -1,6 +1,7 @@
 package index
 
 import (
+	"sort"
 	"strings"
 
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/protocol"
@@ -67,6 +68,71 @@ func PositiveSeed(branch query.Node) (string, bool) {
 		return "", false
 	}
 	return best, true
+}
+
+// PositiveLiterals returns every literal fragment that a match of branch must
+// contain: the fragments of all positive term and phrase leaves, longest first,
+// without duplicates, at most max of them. A backend whose index can AND
+// several patterns passes them all, so that a common word does not fill the
+// candidate cap before the rare word next to it is considered.
+//
+// Leaves under a nested "or" are skipped: only one side of it has to match.
+func PositiveLiterals(branch query.Node, max int) []string {
+	var out []string
+	seen := map[string]bool{}
+	var walk func(n query.Node)
+	walk = func(n query.Node) {
+		switch n.Op {
+		case "and":
+			for _, child := range n.Nodes {
+				walk(child)
+			}
+		case "term", "phrase":
+			for _, frag := range wildcardFragments(n.Value) {
+				key := strings.ToLower(frag)
+				if !seen[key] {
+					seen[key] = true
+					out = append(out, frag)
+				}
+			}
+		}
+	}
+	walk(branch)
+	sort.SliceStable(out, func(i, j int) bool { return len(out[i]) > len(out[j]) })
+	if len(out) > max {
+		out = out[:max]
+	}
+	return out
+}
+
+// NameSeed is PositiveSeed for backends that can only query file names: it
+// ignores leaves scoped to the path ("path:projects"), whose text need not
+// appear in the name at all. ok is false when only path-scoped or negated
+// leaves exist.
+func NameSeed(branch query.Node) (string, bool) {
+	var strip func(n query.Node) (query.Node, bool)
+	strip = func(n query.Node) (query.Node, bool) {
+		switch n.Op {
+		case "and", "or":
+			out := n
+			out.Nodes = nil
+			for _, child := range n.Nodes {
+				if c, ok := strip(child); ok {
+					out.Nodes = append(out.Nodes, c)
+				}
+			}
+			return out, len(out.Nodes) > 0
+		case "term", "phrase":
+			return n, n.Field != "path"
+		default:
+			return n, true
+		}
+	}
+	stripped, ok := strip(branch)
+	if !ok {
+		return "", false
+	}
+	return PositiveSeed(stripped)
 }
 
 // wildcardFragments splits s on '*' and '?' and returns the non-empty pieces.
@@ -214,10 +280,40 @@ func longestRequiredLiteralRun(alt string) string {
 		if ch == '\\' && i+1 < len(alt) {
 			next := alt[i+1]
 			i += 2
-			if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') {
-				// \d \w \s \D \W \S \b \B and any other letter escape:
-				// these are class shorthands or zero-width assertions → break run.
+			if (next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') || (next >= '0' && next <= '9') {
+				// \d \w \s \b and other letter escapes are classes or
+				// assertions; \x41, \x{1F600}, \101 and \pL spell a character
+				// some other way. None contributes literal text: break the run
+				// and skip the digits or {…} that belong to the escape.
 				endRun()
+				switch {
+				case next == 'Q':
+					// \Q…\E quotes literally; skip it rather than model it.
+					if end := strings.Index(alt[i:], `\E`); end >= 0 {
+						i += end + 2
+					} else {
+						i = len(alt)
+					}
+				case i < len(alt) && alt[i] == '{' && (next == 'x' || next == 'p' || next == 'P'):
+					for i < len(alt) && alt[i] != '}' {
+						i++
+					}
+					if i < len(alt) {
+						i++
+					}
+				case next == 'x':
+					for n := 0; n < 2 && i < len(alt) && isHexDigit(alt[i]); n++ {
+						i++
+					}
+				case next == 'p' || next == 'P':
+					if i < len(alt) {
+						i++ // one-letter class name
+					}
+				case next >= '0' && next <= '9':
+					for i < len(alt) && alt[i] >= '0' && alt[i] <= '9' {
+						i++
+					}
+				}
 				i = consumeQuantifier(i)
 			} else if depth == 0 {
 				// \. \* \( \) \\ \{ \} \+ \? \^ \$ etc. → literal symbol.
@@ -337,4 +433,8 @@ func normalizeAndDedupe(paths []string) []protocol.FileResult {
 		results = append(results, r)
 	}
 	return results
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 }

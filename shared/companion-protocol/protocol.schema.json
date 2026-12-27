@@ -87,7 +87,11 @@
         },
         "paired": {
           "type": "boolean",
-          "description": "Whether the calling client has a valid pairing token."
+          "description": "Whether the calling client (identified by its Origin header) is paired."
+        },
+        "proof": {
+          "type": "string",
+          "description": "HMAC-SHA256(caller's token, the ?c= nonce) in lowercase hex. Present only when the caller's Origin is paired and it sent a nonce. Lets a client confirm the daemon's identity before sending its token."
         },
         "pairingOpen": {
           "type": "boolean",
@@ -110,9 +114,13 @@
     },
     "PairRequest": {
       "type": "object",
-      "description": "Body of POST /v1/pair. Requires the pairing window to be open.",
-      "required": ["clientName"],
+      "description": "Body of POST /v1/pair. Requires an extension Origin, an open pairing window and that window's code.",
+      "required": ["clientName", "code"],
       "properties": {
+        "code": {
+          "type": "string",
+          "description": "The pairing code shown on the companion's setup page."
+        },
         "clientName": {
           "type": "string",
           "minLength": 1,
@@ -310,6 +318,10 @@
         "iconHint": {
           "type": "string",
           "description": "Optional extra hint for icon selection, e.g. a MIME type or Android app package id."
+        },
+        "matchedContent": {
+          "type": "boolean",
+          "description": "True when the file matched on its contents rather than its name or path. Only set when the request had filters.content."
         }
       },
       "additionalProperties": false
@@ -388,7 +400,7 @@
       "required": ["error", "message"],
       "properties": {
         "error": {
-          "enum": ["unauthorized", "pairing_closed", "bad_request", "indexer_unavailable", "unsupported_mode", "internal"],
+          "enum": ["unauthorized", "pairing_closed", "bad_code", "bad_request", "indexer_unavailable", "unsupported_mode", "internal"],
           "description": "Machine-readable error code."
         },
         "message": {

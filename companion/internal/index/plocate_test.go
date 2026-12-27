@@ -415,15 +415,17 @@ func TestPlocate_RegexMode_DegradedTrue(t *testing.T) {
 }
 
 func TestPlocate_RunnerError_RegexMode(t *testing.T) {
-	// Runner errors in regex mode must propagate to the caller.
-	fr := &fakeRunner{returnErr: errors.New("plocate: database not found")}
+	// locate exits non-zero when nothing matches, so a failing lookup is "no
+	// results", not a failed search — a regex typed letter by letter would
+	// otherwise keep erroring.
+	fr := &fakeRunner{returnErr: errors.New("exit status 1")}
 	idx := index.NewPlocateIndexer(fr)
 	idx.Bin = "plocate"
 
 	ast, _ := query.Parse(`report`, query.ModeRegex)
-	_, _, err := idx.Query(context.Background(), ast, query.ModeRegex, protocol.SearchRequest{})
-	if err == nil {
-		t.Error("expected runner error to propagate in regex mode")
+	got, degraded, err := idx.Query(context.Background(), ast, query.ModeRegex, protocol.SearchRequest{})
+	if err != nil || len(got) != 0 || !degraded {
+		t.Errorf("got=%v degraded=%v err=%v want empty, degraded, nil", got, degraded, err)
 	}
 }
 
@@ -528,5 +530,24 @@ func TestPlocate_GlobMetacharactersAreMatchedLiterally(t *testing.T) {
 	}
 	if got := fr.calls[0].args[len(fr.calls[0].args)-1]; got != `*\[draft]*` {
 		t.Errorf("pattern=%q want %q", got, `*\[draft]*`)
+	}
+}
+
+func TestPlocate_MultiWordQueryRequiresEveryWordInTheIndex(t *testing.T) {
+	fr := &fakeRunner{}
+	idx := index.NewPlocateIndexer(fr)
+	idx.Bin = "plocate"
+	req := protocol.SearchRequest{}
+	req.Filters.PathPrefix = "/home/me/Documents"
+	ast, _ := query.Parse("commonword zebra -draft", query.ModeSimple)
+	if _, _, err := idx.Query(context.Background(), ast, query.ModeSimple, req); err != nil {
+		t.Fatal(err)
+	}
+	if len(fr.calls) != 1 {
+		t.Fatalf("calls=%d want 1", len(fr.calls))
+	}
+	// Both positive words and the path filter are ANDed; the negated word is not sent.
+	if got, want := strings.Join(fr.calls[0].args, " "), "-i -A -l 500 -- commonword zebra /home/me/Documents"; got != want {
+		t.Errorf("args=%q want %q", got, want)
 	}
 }

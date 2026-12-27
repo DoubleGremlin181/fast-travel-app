@@ -20,14 +20,29 @@ const (
 // BalooIndexer queries the KDE Baloo file index via the baloosearch CLI.
 type BalooIndexer struct {
 	runner Runner
-	avail  bool
+	// Bin is the resolved baloosearch binary (baloosearch6 on Plasma 6).
+	Bin   string
+	avail bool
 }
 
 // NewBalooIndexer creates a BalooIndexer using r for command execution.
 // Available() returns true if baloosearch is found on PATH.
 func NewBalooIndexer(r Runner) *BalooIndexer {
-	_, ok := LookPath("baloosearch")
-	return &BalooIndexer{runner: r, avail: ok}
+	// Plasma 6 ships the tool as baloosearch6.
+	bin, ok := LookPath("baloosearch6")
+	if !ok {
+		bin, ok = LookPath("baloosearch")
+	}
+	return &BalooIndexer{runner: r, Bin: bin, avail: ok}
+}
+
+// bin returns the resolved binary, or the classic name when none was resolved
+// (tests construct the indexer on hosts without Baloo).
+func (b *BalooIndexer) bin() string {
+	if b.Bin == "" {
+		return "baloosearch"
+	}
+	return b.Bin
 }
 
 func (b *BalooIndexer) ID() string      { return "baloo" }
@@ -69,7 +84,7 @@ func (b *BalooIndexer) Capabilities() protocol.Capabilities {
 // The trailing "Elapsed: …" line and any other non-absolute-path lines are
 // dropped by parseBalooOutput. All paths are normalized and deduplicated;
 // stale index entries (Normalize fails) are silently skipped.
-func (b *BalooIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode, _ protocol.SearchRequest) ([]protocol.FileResult, bool, error) {
+func (b *BalooIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode, req protocol.SearchRequest) ([]protocol.FileResult, bool, error) {
 	if _, ok := RegexPattern(ast); ok {
 		// Baloo has no regex; signal degraded so the registry routes elsewhere.
 		return nil, true, nil
@@ -83,7 +98,7 @@ func (b *BalooIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode, 
 			// No positive literal anchor; skip this branch.
 			continue
 		}
-		out, err := b.runner.Run(ctx, "baloosearch", "-l", balooLimit, "--", seed)
+		out, err := b.runner.Run(ctx, b.bin(), "-l", balooLimit, "--", seed)
 		if err != nil {
 			continue
 		}
@@ -95,7 +110,18 @@ func (b *BalooIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode, 
 		}
 		all = append(all, paths...)
 	}
-	return normalizeAndDedupe(all), degraded, nil
+	results := normalizeAndDedupe(all)
+	if req.Filters.Content {
+		// baloosearch matches file contents as well as names. Mark every hit
+		// as a possible content match; the pipeline clears the mark on those
+		// whose name or path matches and keeps the rest only because contents
+		// were asked for. Only the seed word is checked against contents, so a
+		// multi-word query can over-match here.
+		for i := range results {
+			results[i].MatchedContent = true
+		}
+	}
+	return results, degraded, nil
 }
 
 // parseBalooOutput reads baloosearch stdout. baloosearch prints one absolute

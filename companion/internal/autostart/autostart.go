@@ -18,11 +18,22 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
+
+	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/proc"
 )
 
 // ---------------------------------------------------------------------------
 // Shared constants
 // ---------------------------------------------------------------------------
+
+// BackgroundFlag is passed by every autostart entry, so a login start stays
+// silent while a start by the user opens the setup page.
+const BackgroundFlag = "--background"
+
+func xmlEscape(s string) string {
+	return strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;").Replace(s)
+}
 
 const (
 	desktopFilename     = "fast-travel-companion.desktop"
@@ -37,7 +48,14 @@ const (
 
 // desktopContent returns the .desktop file contents for the given execPath.
 func desktopContent(execPath string) string {
-	return fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Fast Travel Companion\nExec=%s\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\nTerminal=false\n", execPath)
+	return fmt.Sprintf("[Desktop Entry]\nType=Application\nName=Fast Travel Companion\nExec=%s %s\nX-GNOME-Autostart-enabled=true\nNoDisplay=true\nTerminal=false\n", desktopQuote(execPath), BackgroundFlag)
+}
+
+// desktopQuote quotes a path for a .desktop Exec line, so a path containing
+// spaces or shell-like characters is still one argument.
+func desktopQuote(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "`", "\\`", `$`, `\$`)
+	return `"` + r.Replace(s) + `"`
 }
 
 // installLinux writes the XDG autostart .desktop file into autostartDir.
@@ -83,7 +101,8 @@ func linuxAutostartDir() (string, error) {
 
 // buildRegAddArgs returns the argv slice (after "reg") to install the Run key.
 func buildRegAddArgs(execPath string) []string {
-	return []string{"add", regKeyPath, "/v", regValueName, "/t", "REG_SZ", "/d", execPath, "/f"}
+	// The value is a command line: quote the path so one with spaces survives.
+	return []string{"add", regKeyPath, "/v", regValueName, "/t", "REG_SZ", "/d", `"` + execPath + `" ` + BackgroundFlag, "/f"}
 }
 
 // buildRegQueryArgs returns the argv slice (after "reg") to check the Run key.
@@ -111,12 +130,13 @@ func buildLaunchAgentPlist(execPath string) string {
 	<key>ProgramArguments</key>
 	<array>
 		<string>%s</string>
+		<string>%s</string>
 	</array>
 	<key>RunAtLoad</key>
 	<true/>
 </dict>
 </plist>
-`, execPath)
+`, xmlEscape(execPath), BackgroundFlag)
 }
 
 // darwinLaunchAgentDir returns ~/Library/LaunchAgents.
@@ -143,7 +163,7 @@ func Install(execPath string) error {
 		}
 		return installLinux(dir, execPath)
 	case "windows":
-		return exec.Command("reg", buildRegAddArgs(execPath)...).Run()
+		return hidden("reg", buildRegAddArgs(execPath)...).Run()
 	case "darwin":
 		dir, err := darwinLaunchAgentDir()
 		if err != nil {
@@ -171,7 +191,7 @@ func Uninstall() error {
 		return uninstallLinux(dir)
 	case "windows":
 		// reg delete exits non-zero if the value doesn't exist; treat as no-op.
-		exec.Command("reg", buildRegDeleteArgs()...).Run() //nolint:errcheck
+		hidden("reg", buildRegDeleteArgs()...).Run() //nolint:errcheck
 		return nil
 	case "darwin":
 		dir, err := darwinLaunchAgentDir()
@@ -199,7 +219,7 @@ func IsInstalled() bool {
 		}
 		return isInstalledLinux(dir)
 	case "windows":
-		return exec.Command("reg", buildRegQueryArgs()...).Run() == nil
+		return hidden("reg", buildRegQueryArgs()...).Run() == nil
 	case "darwin":
 		dir, err := darwinLaunchAgentDir()
 		if err != nil {
@@ -210,4 +230,11 @@ func IsInstalled() bool {
 	default:
 		return false
 	}
+}
+
+// hidden builds a command that does not flash a console window on Windows.
+func hidden(name string, args ...string) *exec.Cmd {
+	cmd := exec.Command(name, args...)
+	proc.Hide(cmd)
+	return cmd
 }

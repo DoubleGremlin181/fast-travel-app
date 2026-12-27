@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"errors"
 	"os"
 	"sort"
 	"strings"
@@ -10,6 +11,13 @@ import (
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/protocol"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/query"
 )
+
+// maxORBranches bounds how many alternatives one query may have.
+const maxORBranches = 16
+
+// ErrQueryTooBroad is returned for a query with more than maxORBranches
+// alternatives. The HTTP server maps it to bad_request.
+var ErrQueryTooBroad = errors.New("too many OR alternatives in the query (limit 16)")
 
 // Search runs the full search pipeline:
 //  1. Parse the query; return an error (mapped to bad_request by the server) on failure.
@@ -36,6 +44,11 @@ func Search(ctx context.Context, idx Indexer, req protocol.SearchRequest) (proto
 		ast = query.Node{Op: "phrase", Field: "name", Value: strings.TrimSpace(req.Query)}
 	}
 
+	// Each OR branch costs the backend at least one index lookup.
+	if len(ORBranches(ast)) > maxORBranches {
+		return protocol.SearchResponse{}, ErrQueryTooBroad
+	}
+
 	raw, degraded, err := idx.Query(ctx, ast, req.QueryMode, req)
 	if err != nil {
 		return protocol.SearchResponse{}, err
@@ -53,6 +66,11 @@ func Search(ctx context.Context, idx Indexer, req protocol.SearchRequest) (proto
 	filtered := make([]protocol.FileResult, 0, len(raw))
 	for _, r := range raw {
 		if Matches(r, matchAst, req.QueryMode, req.CaseSensitive) {
+			r.MatchedContent = false
+			filtered = append(filtered, r)
+		} else if r.MatchedContent && req.Filters.Content {
+			// The index matched this file on its contents, which the matcher
+			// cannot see. Trust the backend, and only when contents were asked for.
 			filtered = append(filtered, r)
 		}
 	}
@@ -83,8 +101,12 @@ func Search(ctx context.Context, idx Indexer, req protocol.SearchRequest) (proto
 		// PageSize <= 0 means "return all"; tests always pass a positive size.
 		pageSlice = filtered
 	} else {
-		lo := page * size
-		hi := lo + size
+		// Compare before multiplying: page*size can overflow for a huge page.
+		lo, hi := total, total
+		if page <= total/size {
+			lo = page * size
+			hi = lo + size
+		}
 		if lo >= total {
 			pageSlice = []protocol.FileResult{} // out-of-range page → empty, not nil
 		} else {
@@ -240,7 +262,7 @@ func applyFilters(results []protocol.FileResult, f protocol.Filters) []protocol.
 		}
 
 		// PathPrefix filter.
-		if f.PathPrefix != "" && !strings.HasPrefix(r.Path, f.PathPrefix) {
+		if f.PathPrefix != "" && !underPath(r.Path, f.PathPrefix) {
 			continue
 		}
 
@@ -403,4 +425,18 @@ func sortResults(results []protocol.FileResult, s protocol.Sort) {
 		}
 		return a.Path < b.Path
 	})
+}
+
+// underPath reports whether path is prefix itself or lies inside it. A plain
+// string prefix would let "/home/u/doc" match "/home/u/documents-old".
+func underPath(path, prefix string) bool {
+	trimmed := strings.TrimRight(prefix, `/\`)
+	if trimmed == "" {
+		return strings.HasPrefix(path, prefix)
+	}
+	if !strings.HasPrefix(path, trimmed) {
+		return false
+	}
+	rest := path[len(trimmed):]
+	return rest == "" || rest[0] == '/' || rest[0] == '\\'
 }

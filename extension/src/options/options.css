@@ -1396,15 +1396,50 @@ button:disabled {
 }
 
 .ls-install-cmd {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
   margin: 6px 0;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--surface-2, transparent);
   font-size: 12px;
+}
+
+.ls-install-cmd code {
+  flex: 1;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: all;
+}
+
+.ls-copy-btn {
+  flex-shrink: 0;
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+.ls-install-guide a {
+  color: var(--primary);
+}
+
+.ls-pair-form {
+  align-items: center;
+}
+
+.ls-pair-code {
+  width: 9em;
+  font: 600 18px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  letter-spacing: 0.25em;
+  text-align: center;
+}
+
+.ls-pair-error {
+  min-height: 1.3em;
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--danger);
 }
 
 /* ---- Per-device icon overrides ---- */

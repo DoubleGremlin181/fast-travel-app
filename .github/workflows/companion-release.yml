@@ -1,5 +1,9 @@
 name: Companion Release
 
+# Builds, signs and publishes the Fast Travel Companion for Linux, Windows and
+# macOS. The companion versions independently of the extension and Android app
+# (see .github/workflows/release.yml for those).
+
 on:
   workflow_dispatch:
     inputs:
@@ -15,13 +19,15 @@ permissions:
   contents: write
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: companion-release
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build and publish companion binaries
+  build:
+    name: Build and test
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
@@ -29,42 +35,137 @@ jobs:
         with:
           go-version: '1.24.x'
 
-      # ── Resolve version ────────────────────────────────────────────────────
       - name: Resolve version
         id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            VERSION="${{ inputs.version }}"
+            VERSION="$INPUT_VERSION"
           else
             # Strip the 'companion-v' prefix from the pushed tag name.
             VERSION="${GITHUB_REF_NAME#companion-v}"
           fi
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.-]+)?$'; then
+            echo "::error::'$VERSION' is not a version like 1.2.3"
+            exit 1
+          fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
-      # ── Build ──────────────────────────────────────────────────────────────
-      - name: Build companion binaries
+      - name: Test
+        working-directory: companion
+        run: go vet ./... && go test ./...
+
+      - name: Build all targets
         run: companion/scripts/build.sh "${{ steps.version.outputs.version }}"
 
-      - name: Generate SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: companion-unsigned
+          path: companion/dist/
+          if-no-files-found: error
+
+  sign-macos:
+    name: Sign the macOS binary
+    needs: build
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: companion-unsigned
+          path: companion/dist
+
+      # Same approach as the DockDoor fork: a developer certificate from the
+      # SIGNING_CERT_P12 / SIGNING_CERT_PASSWORD secrets, no notarization.
+      # Without the secrets the binary keeps its ad-hoc signature and the step
+      # warns instead of failing.
+      - name: Sign
+        env:
+          SIGNING_CERT_P12: ${{ secrets.SIGNING_CERT_P12 }}
+          SIGNING_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
         run: |
-          cd companion/dist
+          chmod +x companion/dist/fast-travel-companion-macos-universal
+          companion/scripts/sign-macos.sh companion/dist/fast-travel-companion-macos-universal
+
+      - name: Smoke test on macOS
+        run: |
+          lipo -archs companion/dist/fast-travel-companion-macos-universal
+          companion/dist/fast-travel-companion-macos-universal --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: companion-macos-signed
+          path: companion/dist/fast-travel-companion-macos-universal
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build, sign-macos]
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: companion-unsigned
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: companion-macos-signed
+          path: dist
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          rm -f SHA256SUMS
           sha256sum \
             fast-travel-companion-linux-amd64 \
             fast-travel-companion-linux-arm64 \
             fast-travel-companion-windows-amd64.exe \
             fast-travel-companion-macos-universal \
             > SHA256SUMS
+          cat SHA256SUMS
 
-      # ── Publish ────────────────────────────────────────────────────────────
-      - name: Publish GitHub Release
+      - name: Release notes
+        run: |
+          RAW="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/companion"
+          {
+            echo "The Fast Travel Companion lets the browser extension search files on your computer (\`s <query>\`). It is separate from the extension and Android app releases."
+            echo
+            echo "## Install or update"
+            echo "- **macOS / Linux** — in Terminal: \`curl -fsSL $RAW/install.sh | bash\`"
+            echo "- **Windows** — in PowerShell: \`irm $RAW/install.ps1 | iex\`"
+            echo "- **By hand** — download the file for your system below and run it. On macOS a browser download is quarantined; clear it with \`xattr -d com.apple.quarantine <file>\`, or use the script above. On Windows, SmartScreen may warn about an unknown publisher: **More info → Run anyway**."
+            echo
+            echo "The companion opens a setup page with a pairing code; enter it in the extension under **Settings → Local Search**. It starts at login; \`fast-travel-companion --uninstall\` removes it."
+            echo
+            echo "| File | For |"
+            echo "|---|---|"
+            echo "| \`fast-travel-companion-windows-amd64.exe\` | Windows 10/11 (64-bit) |"
+            echo "| \`fast-travel-companion-macos-universal\` | macOS, Intel and Apple Silicon |"
+            echo "| \`fast-travel-companion-linux-amd64\` | Linux x86-64 |"
+            echo "| \`fast-travel-companion-linux-arm64\` | Linux ARM64 |"
+            echo "| \`SHA256SUMS\` | Checksums the installers verify |"
+          } > notes.md
+
+      - name: Publish
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
-          tag_name: companion-v${{ steps.version.outputs.version }}
-          name: Companion v${{ steps.version.outputs.version }}
-          generate_release_notes: true
+          tag_name: companion-v${{ env.VERSION }}
+          name: Companion v${{ env.VERSION }}
+          body_path: notes.md
+          # The app's release must stay "latest": README links and the
+          # extension's update check read /releases/latest for chrome-extension.zip.
+          make_latest: false
+          fail_on_unmatched_files: true
           files: |
-            companion/dist/fast-travel-companion-linux-amd64
-            companion/dist/fast-travel-companion-linux-arm64
-            companion/dist/fast-travel-companion-windows-amd64.exe
-            companion/dist/fast-travel-companion-macos-universal
-            companion/dist/SHA256SUMS
+            dist/fast-travel-companion-linux-amd64
+            dist/fast-travel-companion-linux-arm64
+            dist/fast-travel-companion-windows-amd64.exe
+            dist/fast-travel-companion-macos-universal
+            dist/SHA256SUMS

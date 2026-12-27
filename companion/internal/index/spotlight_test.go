@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +23,31 @@ func newSpotlight(fr index.Runner) *index.SpotlightIndexer {
 	idx := index.NewSpotlightIndexer(fr)
 	idx.Bin = "mdfind"
 	return idx
+}
+
+// nameOnly is a titleOnly request, which limits Spotlight to its name pass.
+func nameOnly() protocol.SearchRequest {
+	req := protocol.SearchRequest{}
+	req.Filters.TitleOnly = true
+	return req
+}
+
+// mdfindFake answers by query: outputs maps "<onlyin>|<query>" to stdout.
+type mdfindFake struct {
+	outputs map[string]string
+	calls   []string
+}
+
+func (m *mdfindFake) Run(_ context.Context, _ string, args ...string) ([]byte, error) {
+	onlyIn := ""
+	for i, a := range args {
+		if a == "-onlyin" && i+1 < len(args) {
+			onlyIn = args[i+1]
+		}
+	}
+	key := onlyIn + "|" + args[len(args)-1]
+	m.calls = append(m.calls, key)
+	return []byte(m.outputs[key]), nil
 }
 
 func nulJoin(paths ...string) string {
@@ -44,7 +70,7 @@ func TestSpotlight_IdentityAndCapabilities(t *testing.T) {
 	}
 	want := protocol.Capabilities{
 		BooleanOps: true, PrefixWildcard: true, InfixWildcard: true,
-		Regex: true, PathScope: true, Content: false,
+		Regex: true, PathScope: true, Content: true,
 	}
 	if got := idx.Capabilities(); got != want {
 		t.Errorf("Capabilities=%+v want %+v", got, want)
@@ -60,7 +86,7 @@ func TestSpotlight_SubstringQuery(t *testing.T) {
 	fr := &fakeRunner{stdouts: []string{nulJoin(hit, stale, hit)}}
 	idx := newSpotlight(fr)
 
-	got, degraded, err := idx.Query(context.Background(), mustParse(t, "report", query.ModeSimple), query.ModeSimple, protocol.SearchRequest{})
+	got, degraded, err := idx.Query(context.Background(), mustParse(t, "report", query.ModeSimple), query.ModeSimple, nameOnly())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -84,7 +110,7 @@ func TestSpotlight_EscapesQueryMetacharacters(t *testing.T) {
 	idx := newSpotlight(fr)
 	// A phrase keeps its quote, backslash and wildcard characters literal.
 	ast := query.Node{Op: "phrase", Field: "name", Value: `a"b\c*d?e`}
-	if _, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+	if _, _, err := idx.Query(context.Background(), ast, query.ModeSimple, nameOnly()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fr.calls) != 1 {
@@ -102,7 +128,7 @@ func TestSpotlight_OneQueryPerORBranch_SkipsPureNegation(t *testing.T) {
 	fr := &fakeRunner{}
 	idx := newSpotlight(fr)
 	ast := mustParse(t, "alpha OR beta", query.ModeSimple)
-	if _, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+	if _, _, err := idx.Query(context.Background(), ast, query.ModeSimple, nameOnly()); err != nil {
 		t.Fatal(err)
 	}
 	if len(fr.calls) != 2 {
@@ -325,5 +351,137 @@ func TestSpotlight_PathsAreNormalizedToNFC(t *testing.T) {
 	}
 	if !index.Matches(got[0], ast, query.ModeSimple, false) {
 		t.Error("an NFC query must match the normalized name")
+	}
+}
+
+// --- folder pass ---
+
+func TestSpotlight_FolderPassFindsFilesByFolderName(t *testing.T) {
+	dir := t.TempDir()
+	folder := filepath.Join(dir, "Tax 2024")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	inside := filepath.Join(folder, "receipt.pdf")
+	writeTestFile(t, inside)
+
+	fake := &mdfindFake{outputs: map[string]string{
+		`|kMDItemFSName == "*tax*"cd`: nulJoin(folder),
+		`|kMDItemContentTypeTree == "public.folder" && kMDItemFSName == "*tax*"cd`: nulJoin(folder),
+		folder + `|kMDItemFSName == "*"`:                                           nulJoin(inside),
+	}}
+	ast := mustParse(t, "tax", query.ModeSimple)
+	got, _, err := newSpotlight(fake).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, r := range got {
+		paths = append(paths, r.Path)
+	}
+	if strings.Join(paths, ",") != folder+","+inside {
+		t.Errorf("paths=%v want the folder and the file inside it", paths)
+	}
+
+	// End to end: the pipeline keeps the file as a path-only match, below the folder.
+	resp, err := index.Search(context.Background(), newSpotlight(fake), protocol.SearchRequest{Query: "tax", QueryMode: query.ModeSimple, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Total != 2 || resp.Results[0].Path != folder || resp.Results[1].Path != inside {
+		t.Errorf("pipeline results=%+v want folder then file", resp.Results)
+	}
+}
+
+func TestSpotlight_FolderPassSkippedForTitleOnlyAndShortSeeds(t *testing.T) {
+	for name, tc := range map[string]struct {
+		q   string
+		req protocol.SearchRequest
+	}{
+		"titleOnly":  {"report", nameOnly()},
+		"short seed": {"ab", protocol.SearchRequest{}},
+	} {
+		fake := &mdfindFake{}
+		if _, _, err := newSpotlight(fake).Query(context.Background(), mustParse(t, tc.q, query.ModeSimple), query.ModeSimple, tc.req); err != nil {
+			t.Fatal(err)
+		}
+		if len(fake.calls) != 1 {
+			t.Errorf("%s: calls=%v want only the name query", name, fake.calls)
+		}
+	}
+}
+
+// --- content pass ---
+
+func TestSpotlight_ContentQueryCompilation(t *testing.T) {
+	for q, want := range map[string]string{
+		"budget":          `kMDItemTextContent == "budget"cd`,
+		"budget 2024":     `(kMDItemTextContent == "budget"cd && kMDItemTextContent == "2024"cd)`,
+		"budget -draft":   `(kMDItemTextContent == "budget"cd && kMDItemTextContent != "draft"cd)`,
+		`"annual report"`: `kMDItemTextContent == "annual report"cd`,
+		`say "hi"`:        `(kMDItemTextContent == "say"cd && kMDItemTextContent == "hi"cd)`,
+	} {
+		fake := &mdfindFake{}
+		req := nameOnly()
+		req.Filters.Content = true
+		if _, _, err := newSpotlight(fake).Query(context.Background(), mustParse(t, q, query.ModeSimple), query.ModeSimple, req); err != nil {
+			t.Fatal(err)
+		}
+		if len(fake.calls) != 2 || fake.calls[1] != "|"+want {
+			t.Errorf("%q: calls=%q want content query %q", q, fake.calls, want)
+		}
+	}
+
+	// Wildcard mode keeps the user's wildcards in the content query.
+	fake := &mdfindFake{}
+	req := nameOnly()
+	req.Filters.Content = true
+	if _, _, err := newSpotlight(fake).Query(context.Background(), mustParse(t, "bud*", query.ModeWildcard), query.ModeWildcard, req); err != nil {
+		t.Fatal(err)
+	}
+	if got := fake.calls[len(fake.calls)-1]; got != `|kMDItemTextContent == "bud*"cd` {
+		t.Errorf("wildcard content query=%q", got)
+	}
+}
+
+func TestSpotlight_ContentOnlyWhenRequested_AndKeptByPipeline(t *testing.T) {
+	dir := t.TempDir()
+	byName := filepath.Join(dir, "budget.xlsx")
+	byContent := filepath.Join(dir, "meeting notes.txt")
+	writeTestFile(t, byName)
+	writeTestFile(t, byContent)
+	fake := &mdfindFake{outputs: map[string]string{
+		`|kMDItemFSName == "*budget*"cd`:    nulJoin(byName),
+		`|kMDItemTextContent == "budget"cd`: nulJoin(byContent, byName),
+	}}
+
+	// Not requested: no content query, no content result.
+	resp, err := index.Search(context.Background(), newSpotlight(fake), protocol.SearchRequest{Query: "budget", QueryMode: query.ModeSimple, PageSize: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Total != 1 {
+		t.Fatalf("without content: total=%d want 1", resp.Total)
+	}
+	for _, c := range fake.calls {
+		if strings.Contains(c, "kMDItemTextContent") {
+			t.Fatalf("content was queried without being requested: %v", fake.calls)
+		}
+	}
+
+	req := protocol.SearchRequest{Query: "budget", QueryMode: query.ModeSimple, PageSize: 10}
+	req.Filters.Content = true
+	resp, err = index.Search(context.Background(), newSpotlight(fake), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Total != 2 {
+		t.Fatalf("with content: total=%d want 2", resp.Total)
+	}
+	if resp.Results[0].Path != byName || resp.Results[0].MatchedContent {
+		t.Errorf("first=%+v want the name match, not flagged as a content match", resp.Results[0])
+	}
+	if resp.Results[1].Path != byContent || !resp.Results[1].MatchedContent {
+		t.Errorf("second=%+v want the content match, flagged", resp.Results[1])
 	}
 }

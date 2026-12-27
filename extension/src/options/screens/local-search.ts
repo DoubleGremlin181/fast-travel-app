@@ -1,15 +1,10 @@
 /**
- * "Local Search" settings screen — companion status + pairing flow,
- * enable toggle, `s`-keyword collision guard, and capability-gated defaults.
+ * Local Search settings screen — companion status, install guide, pairing by
+ * code, enable toggle, ‘s’-keyword collision guard, capability-gated defaults.
  *
- * Phase 2b: options screen only.  The results UI and `s` command intercept
- * are Phase 3.
- *
- * Security note: the companion's /v1/pairing/open endpoint is same-origin-
- * guarded and cannot be called from the extension.  Pairing is opened either
- * automatically on the companion's first run, or by the user clicking "Open
- * Pairing" on the companion's own /setup page.  This screen only calls
- * companionClient.pair() — it never calls companionClient.openPairingWindow().
+ * Pairing: the companion shows a one-time code on its own setup page (which
+ * only the companion can open); the user types it here. Nothing on this
+ * screen can open a pairing window by itself.
  */
 
 import { el, card, screenHeader } from "../dom.js";
@@ -20,6 +15,7 @@ import { getLocalSearchPrefs, setLocalSearchPrefs } from "../../core/local-searc
 import { buildTriggerMap } from "../../core/parser.js";
 import type { FastTravelConfig } from "../../core/types.js";
 import type { PingResponse } from "../../core/companion-types.js";
+import type { DiscoverResult } from "../../core/companion-client.js";
 import {
   regexAvailable,
   contentAvailable,
@@ -31,7 +27,13 @@ export { regexAvailable, contentAvailable };
 
 // ── Status type ────────────────────────────────────────────────────────────────
 
-export type CompanionStatus = "notFound" | "unpaired" | "connected" | "disconnected";
+export type CompanionStatus =
+  | "notFound"
+  | "unpaired"
+  | "connected"
+  | "disconnected"
+  | "companionTooOld"
+  | "extensionTooOld";
 
 // ── Pure helpers (exported for unit tests) ────────────────────────────────────
 
@@ -59,25 +61,46 @@ export function configHasSTrigger(config: FastTravelConfig): boolean {
  * Derive the companion connection status from a discover() result and stored
  * prefs.
  *
- * - null + no previous port  → "notFound"      (never seen a companion)
- * - null + had previous port → "disconnected"  (companion went away)
- * - result + ping.paired + has token → "connected"
- * - result + otherwise       → "unpaired"
+ * - null + never paired          → "notFound"
+ * - null + paired before         → "disconnected"  (companion went away)
+ * - protocol version mismatch    → "companionTooOld" / "extensionTooOld"
+ * - companion proved our token   → "connected"
+ * - otherwise                    → "unpaired"
  */
 export function deriveStatus(
-  result: { port: number; ping: PingResponse } | null,
+  result: Pick<DiscoverResult, "verified" | "compat"> | null,
   prefs: { port?: number; token?: string },
 ): CompanionStatus {
   if (result === null) {
-    return prefs.port !== undefined ? "disconnected" : "notFound";
+    return prefs.token !== undefined ? "disconnected" : "notFound";
   }
-  if (result.ping.paired && prefs.token) return "connected";
-  return "unpaired";
+  if (result.compat !== "ok") return result.compat;
+  return result.verified ? "connected" : "unpaired";
+}
+
+/** Human-readable name of the indexer serving searches, for the status line. */
+export function activeIndexerName(ping: PingResponse): string {
+  const idx = ping.indexers.find((i) => i.id === ping.defaultIndexer);
+  return idx?.name ?? "";
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
 
-const RELEASES_URL = "https://github.com/DoubleGremlin181/fast-travel-app/releases";
+/** Releases page filtered to companion releases (the repo also publishes the app there). */
+const RELEASES_URL =
+  "https://github.com/DoubleGremlin181/fast-travel-app/releases?q=Companion&expanded=true";
+
+const RAW_BASE = "https://raw.githubusercontent.com/DoubleGremlin181/fast-travel-app/main/companion";
+
+/** One-line installers: download the latest companion, check it, start it. */
+export const INSTALL_COMMANDS: Record<"windows" | "macos" | "linux", string> = {
+  macos: `curl -fsSL ${RAW_BASE}/install.sh | bash`,
+  linux: `curl -fsSL ${RAW_BASE}/install.sh | bash`,
+  windows: `irm ${RAW_BASE}/install.ps1 | iex`,
+};
+
+/** How often the screen re-probes while waiting for the companion to appear or be paired. */
+const POLL_MS = 2500;
 
 // ── Screen entry point ───────────────────────────────────────────────────────
 
@@ -85,18 +108,37 @@ export async function renderLocalSearch(main: HTMLElement): Promise<void> {
   main.appendChild(
     screenHeader(
       "Local Search",
-      "Search files on this device using the ‘s’ command. Requires the Fast Travel Companion daemon.",
+      "Search files on this computer with the ‘s’ command. Needs the Fast Travel Companion, a small program that runs on your computer.",
     ),
   );
 
   const contentArea = el("div", null);
   main.appendChild(contentArea);
 
-  await loadAndRender();
+  let lastStatus: CompanionStatus | null = null;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
 
-  async function loadAndRender(): Promise<void> {
-    contentArea.replaceChildren();
-    contentArea.appendChild(buildLoadingCard());
+  await loadAndRender(true);
+
+  /**
+   * While the companion is missing or unpaired, keep probing so the screen
+   * moves on by itself when the user starts or pairs it. Polling re-renders
+   * only when the status changes, so a code being typed is never wiped.
+   */
+  function schedulePoll(): void {
+    if (pollTimer !== undefined) clearTimeout(pollTimer);
+    if (lastStatus === "connected") return;
+    pollTimer = setTimeout(() => {
+      if (!contentArea.isConnected) return; // user left the screen
+      void loadAndRender(false);
+    }, POLL_MS);
+  }
+
+  async function loadAndRender(showSpinner: boolean): Promise<void> {
+    if (showSpinner) {
+      contentArea.replaceChildren();
+      contentArea.appendChild(buildLoadingCard());
+    }
 
     const [discoverResult, prefs, config] = await Promise.all([
       companionClient.discover(),
@@ -105,6 +147,11 @@ export async function renderLocalSearch(main: HTMLElement): Promise<void> {
     ]);
 
     const status = deriveStatus(discoverResult, prefs);
+    if (!showSpinner && status === lastStatus) {
+      schedulePoll();
+      return;
+    }
+    lastStatus = status;
     const collision = config !== null ? configHasSTrigger(config) : false;
     const os = detectOS(navigator.userAgent);
 
@@ -112,7 +159,12 @@ export async function renderLocalSearch(main: HTMLElement): Promise<void> {
 
     // 1. Companion status card (always shown)
     contentArea.appendChild(
-      buildStatusCard(status, discoverResult, prefs, os, loadAndRender),
+      buildStatusCard(status, discoverResult, os, () => void loadAndRender(true), async (token) => {
+        // Pairing is the user saying "I want this": switch the feature on too,
+        // unless their config already uses the ‘s’ keyword.
+        await setLocalSearchPrefs(collision ? { token } : { token, enabled: true });
+        await loadAndRender(true);
+      }),
     );
 
     // 2. Collision error banner (shown when 's' is already a command trigger)
@@ -131,6 +183,7 @@ export async function renderLocalSearch(main: HTMLElement): Promise<void> {
     if (status === "connected" && discoverResult !== null) {
       contentArea.appendChild(buildDefaultsCard(discoverResult.ping, prefs));
     }
+    schedulePoll();
   }
 }
 
@@ -151,10 +204,10 @@ function buildLoadingCard(): HTMLElement {
 
 function buildStatusCard(
   status: CompanionStatus,
-  result: { port: number; ping: PingResponse } | null,
-  _prefs: { token?: string; port?: number },
+  result: DiscoverResult | null,
   os: "windows" | "macos" | "linux",
   onRetry: () => void,
+  onPaired: (token: string) => Promise<void>,
 ): HTMLElement {
   const section = el("section", { class: "card" });
   section.appendChild(el("div", { class: "card-header" }, "Companion status"));
@@ -163,33 +216,57 @@ function buildStatusCard(
 
   const STATUS_TEXT: Record<CompanionStatus, string> = {
     notFound: "Companion not installed or not running.",
-    unpaired: "Companion detected — pair to connect.",
+    unpaired: "Companion found — enter its code to connect.",
     connected: "Connected ✓",
-    disconnected: "Companion disconnected.",
+    disconnected: "Companion is not running.",
+    companionTooOld: "The companion on this computer is too old for this version of Fast Travel.",
+    extensionTooOld: "The companion on this computer is newer than this version of Fast Travel understands.",
   };
   const STATUS_CLASS: Record<CompanionStatus, string> = {
     notFound: "status",
     unpaired: "status",
     connected: "status success",
     disconnected: "status error",
+    companionTooOld: "status error",
+    extensionTooOld: "status error",
   };
 
-  body.appendChild(el("div", { class: STATUS_CLASS[status] }, STATUS_TEXT[status]));
+  // role=status so a screen reader hears the state change when polling moves it on.
+  body.appendChild(el("div", { class: STATUS_CLASS[status], role: "status" }, STATUS_TEXT[status]));
 
   if (status === "notFound") {
     body.appendChild(buildInstallGuide(os));
     body.appendChild(
-      el("div", { class: "btn-row" }, mkBtn("Refresh", undefined, onRetry)),
+      el("p", { class: "form-hint", style: "margin-top:10px;" }, "This page updates by itself once the companion is running."),
     );
   } else if (status === "disconnected") {
     body.appendChild(
-      el("div", { class: "btn-row" }, mkBtn("Retry", "primary", onRetry)),
+      el(
+        "p",
+        { class: "form-hint", style: "margin-top:8px;" },
+        "Start Fast Travel Companion again (it normally starts when you log in). If you removed it, reinstall it:",
+      ),
     );
+    body.appendChild(buildInstallGuide(os));
+    body.appendChild(el("div", { class: "btn-row" }, mkBtn("Retry", "primary", onRetry)));
   } else if (status === "unpaired" && result !== null) {
-    body.appendChild(buildPairingActions(result.port, result.ping, onRetry));
-  } else if (status === "connected") {
+    body.appendChild(buildPairingActions(result.port, onPaired));
+  } else if (status === "connected" && result !== null) {
+    const indexer = activeIndexerName(result.ping);
     body.appendChild(
-      el("div", { class: "btn-row" }, mkBtn("Refresh", undefined, onRetry)),
+      el(
+        "p",
+        { class: "form-hint", style: "margin-top:6px;" },
+        `Companion ${result.ping.version}${indexer ? ` · searching with ${indexer}` : " · no file index found on this computer"}. ` +
+          "To disconnect this browser, stop or remove the companion, run it again and use its setup page.",
+      ),
+    );
+  } else if (status === "companionTooOld") {
+    body.appendChild(el("p", { class: "form-hint", style: "margin-top:8px;" }, "Update the companion:"));
+    body.appendChild(buildInstallGuide(os));
+  } else if (status === "extensionTooOld") {
+    body.appendChild(
+      el("p", { class: "form-hint", style: "margin-top:8px;" }, "Update the Fast Travel extension to use local search."),
     );
   }
 
@@ -197,164 +274,119 @@ function buildStatusCard(
   return section;
 }
 
-function buildPairingActions(
-  port: number,
-  ping: PingResponse,
-  onDone: () => void,
-): HTMLElement {
-  const wrap = el("div", null);
-
-  if (!ping.pairingOpen) {
-    wrap.appendChild(
-      el(
-        "div",
-        { class: "form-hint", style: "margin-top:10px;" },
-        "Pairing is not yet open on the companion. Open the companion setup page and " +
-          "click “Open Pairing” there, then click Pair now.",
-      ),
-    );
-  }
-
-  const btnRow = el("div", { class: "btn-row" });
-
-  if (!ping.pairingOpen) {
-    const openBtn = mkBtn("Open companion setup", undefined, () => {
-      window.open(`http://127.0.0.1:${port}/setup`, "_blank");
-    });
-    btnRow.appendChild(openBtn);
-  }
-
-  const pairBtn = el("button", { class: "primary", type: "button" }, "Pair now");
-  pairBtn.addEventListener("click", () => {
-    pairBtn.disabled = true;
-    pairBtn.textContent = "Pairing…";
-    companionClient
-      .pair(port, "Fast Travel Extension")
-      .then(async (token) => {
-        await setLocalSearchPrefs({ token });
-        onDone();
-      })
-      .catch((err: unknown) => {
-        const code =
-          err instanceof companionClient.CompanionError ? err.code : "network";
-        if (code === "pairing_closed") {
-          showSnackbar({
-            message:
-              "Pairing is not open. Click “Open companion setup” first, then open pairing from there.",
-          });
-        } else {
-          showSnackbar({
-            message: `Pairing failed: ${(err as Error).message}`,
-          });
-        }
-        pairBtn.disabled = false;
-        pairBtn.textContent = "Pair now";
-      });
-  });
-  btnRow.appendChild(pairBtn);
-  wrap.appendChild(btnRow);
-  return wrap;
-}
-
-/** Terminal one-liner that un-quarantines, marks executable and runs the macOS companion. */
-export const MACOS_RUN_COMMAND =
-  "f=~/Applications/fast-travel-companion-macos-universal; " +
-  "xattr -d com.apple.quarantine \"$f\" 2>/dev/null; chmod +x \"$f\" && \"$f\"";
-
-export function buildInstallGuide(os: "windows" | "macos" | "linux"): HTMLElement {
-  const wrap = el("div", { class: "ls-install-guide" });
-  wrap.appendChild(
-    el(
-      "div",
-      { class: "ls-install-title" },
-      "Install the Fast Travel Companion",
-    ),
-  );
-
-  const assetName =
-    os === "windows"
-      ? "fast-travel-companion-windows-amd64.exe"
-      : os === "macos"
-        ? "fast-travel-companion-macos-universal"
-        : "fast-travel-companion-linux-amd64";
-
+function buildPairingActions(port: number, onPaired: (token: string) => Promise<void>): HTMLElement {
+  const wrap = el("div", { class: "ls-pair" });
   const steps = el("ol", { class: "setup-steps" });
-
-  const li1 = el("li", null);
-  li1.appendChild(document.createTextNode("Download "));
-  li1.appendChild(el("code", null, assetName));
-  if (os === "linux") {
-    li1.appendChild(document.createTextNode(" (or "));
-    li1.appendChild(el("code", null, "fast-travel-companion-linux-arm64"));
-    li1.appendChild(document.createTextNode(" for ARM64) "));
-  }
-  li1.appendChild(document.createTextNode(" from the "));
-  li1.appendChild(
-    el(
-      "a",
-      {
-        href: RELEASES_URL,
-        target: "_blank",
-        rel: "noopener noreferrer",
-      },
-      "Releases page",
-    ),
-  );
-  li1.appendChild(document.createTextNode("."));
-  steps.appendChild(li1);
-
-  if (os === "macos") {
-    // The binary is not notarized, so a browser download is quarantined and
-    // not executable. One Terminal line clears both and starts it.
-    const li2 = el("li", null);
-    li2.appendChild(
-      document.createTextNode(
-        "Move it to the Applications folder in your home folder (it starts at login from wherever it runs), then start it from Terminal:",
-      ),
-    );
-    li2.appendChild(
-      el(
-        "pre",
-        { class: "ls-install-cmd" },
-        el("code", null, MACOS_RUN_COMMAND),
-      ),
-    );
-    li2.appendChild(
-      document.createTextNode(
-        "It opens a setup page in your browser and starts listening on 127.0.0.1.",
-      ),
-    );
-    steps.appendChild(li2);
-    steps.appendChild(
-      el(
-        "li",
-        null,
-        "If macOS asks whether the companion may access Desktop, Documents or Downloads, allow it — " +
-          "files in folders it cannot read are left out of results. " +
-          "Search uses Spotlight, so anything excluded from Spotlight is not found.",
-      ),
-    );
-  } else {
-    steps.appendChild(
-      el(
-        "li",
-        null,
-        os === "windows"
-          ? "Run the .exe — it opens a setup page in your browser and starts listening on 127.0.0.1."
-          : "Make it executable (chmod +x) and run it — it opens a setup page and starts listening on 127.0.0.1.",
-      ),
-    );
-  }
-
   steps.appendChild(
     el(
       "li",
       null,
-      "Once the companion is running, click Refresh above.",
+      "Start Fast Travel Companion again (run the program, or the install command). It opens its setup page with a 6-digit code.",
     ),
   );
-
+  steps.appendChild(el("li", null, "Type the code here:"));
   wrap.appendChild(steps);
+
+  const input = el("input", {
+    type: "text",
+    id: "ls-pair-code",
+    class: "ls-pair-code",
+    inputmode: "numeric",
+    autocomplete: "off",
+    maxlength: "6",
+    placeholder: "000000",
+    "aria-label": "Pairing code from the companion's setup page",
+  });
+  const pairBtn = el("button", { class: "primary", type: "submit" }, "Pair");
+  const error = el("div", { class: "ls-pair-error", role: "alert" });
+  const form = el("form", { class: "btn-row ls-pair-form" }, input, pairBtn);
+  wrap.appendChild(form);
+  wrap.appendChild(error);
+
+  form.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const code = input.value.replace(/\D/g, "");
+    if (code.length !== 6) {
+      error.textContent = "Enter the 6 digits shown on the companion's setup page.";
+      input.focus();
+      return;
+    }
+    error.textContent = "";
+    pairBtn.disabled = true;
+    pairBtn.textContent = "Pairing…";
+    companionClient
+      .pair(port, clientName(), code)
+      .then(onPaired)
+      .catch((err: unknown) => {
+        const errCode = err instanceof companionClient.CompanionError ? err.code : "network";
+        error.textContent =
+          errCode === "bad_code"
+            ? "That code doesn't match. Check the companion's setup page and try again."
+            : errCode === "pairing_closed"
+              ? "That code has expired or was already used. Run the companion again for a new one."
+              : errCode === "network"
+                ? "Could not reach the companion. Is it still running?"
+                : `Pairing failed: ${(err as Error).message}`;
+        pairBtn.disabled = false;
+        pairBtn.textContent = "Pair";
+        input.select();
+      });
+  });
+  return wrap;
+}
+
+/** Name shown for this browser on the companion's "Connected browsers" list. */
+function clientName(): string {
+  const ua = navigator.userAgent;
+  const browser = /Firefox\//.test(ua) ? "Firefox" : /Edg\//.test(ua) ? "Edge" : /Chrome\//.test(ua) ? "Chrome" : "Browser";
+  return `Fast Travel (${browser})`;
+}
+
+export function buildInstallGuide(os: "windows" | "macos" | "linux"): HTMLElement {
+  const wrap = el("div", { class: "ls-install-guide" });
+  wrap.appendChild(el("div", { class: "ls-install-title" }, "Install the Fast Travel Companion"));
+
+  const command = INSTALL_COMMANDS[os];
+  const where = os === "windows" ? "PowerShell" : "Terminal";
+  wrap.appendChild(
+    el("p", { class: "form-hint", style: "margin-top:6px;" }, `Paste this into ${where}. It downloads the latest companion, checks it and starts it:`),
+  );
+
+  const code = el("code", null, command);
+  const copyBtn = el("button", { type: "button", class: "ls-copy-btn" }, "Copy");
+  copyBtn.addEventListener("click", () => {
+    void navigator.clipboard.writeText(command).then(() => {
+      copyBtn.textContent = "Copied";
+      setTimeout(() => (copyBtn.textContent = "Copy"), 1500);
+    });
+  });
+  wrap.appendChild(el("div", { class: "ls-install-cmd" }, code, copyBtn));
+
+  const notes: Record<typeof os, string> = {
+    windows:
+      "Searches use Windows Search, or Everything if its ‘es’ command-line tool is installed. " +
+      "If you download the .exe by hand instead, Windows SmartScreen may warn about an unknown publisher: choose More info → Run anyway.",
+    macos:
+      "Searches use Spotlight. If macOS asks whether the companion may access Desktop, Documents or Downloads, allow it — files it cannot read are left out of results.",
+    linux:
+      "Searches use KDE Baloo, GNOME Tracker or plocate, whichever is installed. If none is, install plocate (for example: sudo apt install plocate).",
+  };
+  wrap.appendChild(el("p", { class: "form-hint", style: "margin-top:8px;" }, notes[os]));
+
+  const manual = el("p", { class: "form-hint", style: "margin-top:8px;" });
+  manual.appendChild(document.createTextNode("Prefer to download it yourself? Get the file for your system from the "));
+  manual.appendChild(el("a", { href: RELEASES_URL, target: "_blank", rel: "noopener noreferrer" }, "companion releases"));
+  manual.appendChild(document.createTextNode(" and run it."));
+  wrap.appendChild(manual);
+
+  wrap.appendChild(
+    el(
+      "p",
+      { class: "form-hint", style: "margin-top:8px;" },
+      "The companion starts when you log in, listens only on this computer and never connects to the internet. " +
+        "Its setup page lists connected browsers and lets you stop or remove it.",
+    ),
+  );
   return wrap;
 }
 
@@ -385,7 +417,12 @@ function buildEnableCard(
         ? "Resolve the keyword conflict above to enable."
         : "Type ‘s <query>’ in the new tab page to search files.";
 
-  const checkbox = el("input", { type: "checkbox", id: "ls-enable", class: "toggle-input" });
+  const checkbox = el("input", {
+    type: "checkbox",
+    id: "ls-enable",
+    class: "toggle-input",
+    "aria-label": "Enable Local Search",
+  });
   checkbox.checked = prefs.enabled && canEnable;
   checkbox.disabled = !canEnable;
 

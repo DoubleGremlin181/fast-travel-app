@@ -86,10 +86,11 @@ func backendsFor(goos string, runner Runner) []Indexer {
 	case "darwin":
 		return []Indexer{NewSpotlightIndexer(runner)}
 	case "windows":
-		return []Indexer{
-			NewEverythingIndexer(runner),
-			NewWindowsSearchIndexer(runner),
+		everything := NewEverythingIndexer(runner)
+		if home, err := os.UserHomeDir(); err == nil {
+			everything.Home = home
 		}
+		return []Indexer{everything, NewWindowsSearchIndexer(runner)}
 	default: // linux and other Unix-likes
 		plocate := NewPlocateIndexer(runner)
 		if home, err := os.UserHomeDir(); err == nil && home != "/" {
@@ -157,6 +158,27 @@ func (r *Registry) Search(ctx context.Context, req protocol.SearchRequest) (prot
 	}
 
 	resp, err := Search(ctx, serving, req)
+	if err != nil && !errors.Is(err, ErrQueryTooBroad) && ctx.Err() == nil {
+		// One backend failing should not fail the search if another can answer.
+		resp = protocol.SearchResponse{}
+	} else if err != nil {
+		return resp, err
+	}
+	if resp.Total == 0 && req.Page == 0 {
+		// The preferred index may simply be switched off or still empty (Baloo
+		// with indexing disabled, a Tracker that has not crawled yet). Ask the
+		// other available backends before reporting "nothing found".
+		for _, idx := range r.ordered {
+			if idx == serving || !idx.Available() {
+				continue
+			}
+			alt, altErr := Search(ctx, idx, req)
+			if altErr == nil && alt.Total > 0 {
+				resp, err = alt, nil
+				break
+			}
+		}
+	}
 	if err != nil {
 		return resp, err
 	}

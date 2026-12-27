@@ -46,6 +46,10 @@ type FileResult struct {
 	ModifiedAt int64    `json:"modifiedAt"`
 	Score      float64  `json:"score"`
 	IconHint   string   `json:"iconHint,omitempty"`
+	// MatchedContent is set when the file matched on its contents rather than
+	// its name or path. Backends set it on results from a content query; the
+	// pipeline keeps it only on results the name/path matcher did not accept.
+	MatchedContent bool `json:"matchedContent,omitempty"`
 }
 
 // Sort describes the sort order for search results.
@@ -121,11 +125,18 @@ type PingResponse struct {
 	PairingOpen    bool          `json:"pairingOpen"`
 	DefaultIndexer string        `json:"defaultIndexer"`
 	Indexers       []IndexerInfo `json:"indexers"`
+	// Proof is HMAC-SHA256(caller's token, the ?c= nonce) in hex. Present only
+	// when the caller's Origin is paired and it sent a nonce. It lets a client
+	// confirm it is talking to the companion it paired with — and that its
+	// token is still valid — before it sends that token anywhere.
+	Proof string `json:"proof,omitempty"`
 }
 
 // PairRequest is the body of POST /v1/pair.
 type PairRequest struct {
 	ClientName string `json:"clientName"`
+	// Code is the pairing code shown on the companion's setup page.
+	Code string `json:"code"`
 }
 
 // PairResponse is the successful response from POST /v1/pair.
@@ -148,6 +159,7 @@ type OpenResponse struct {
 const (
 	ErrUnauthorized       = "unauthorized"
 	ErrPairingClosed      = "pairing_closed"
+	ErrBadCode            = "bad_code"
 	ErrBadRequest         = "bad_request"
 	ErrIndexerUnavailable = "indexer_unavailable"
 	ErrUnsupportedMode    = "unsupported_mode"

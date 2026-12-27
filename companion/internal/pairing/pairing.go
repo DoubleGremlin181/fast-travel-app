@@ -1,226 +1,265 @@
-// Package pairing implements the companion daemon's security boundary.
+// Package pairing decides which browser extensions may use the companion.
 //
-// It mints and persists a 256-bit bearer token, enforces an Origin allowlist
-// for auto-pairing, and manages a time-bounded pairing window that the user
-// must explicitly open before an unknown extension can pair. All data endpoints
-// must call Authorize; arbitrary local pages that never paired cannot obtain
-// a token and therefore cannot read the user's files.
+// Pairing needs two things an attacker on the same machine or in the same
+// browser does not have at once: an extension origin, and a short code that is
+// only shown on the companion's setup page — a page that itself can only be
+// opened with a key stored in the user's config directory.
+//
+// Each paired extension gets its own token, so one can be revoked without
+// affecting the others.
 package pairing
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
-// ErrPairingClosed is returned by Pair when the pairing window is closed and
-// the caller's origin is not on the configured allowlist.
-var ErrPairingClosed = errors.New("pairing closed")
+var (
+	// ErrPairingClosed: no pairing window is open (never opened, expired, used,
+	// or closed after too many wrong codes).
+	ErrPairingClosed = errors.New("pairing closed")
+	// ErrBadCode: the pairing code does not match the one on the setup page.
+	ErrBadCode = errors.New("wrong pairing code")
+	// ErrBadOrigin: the caller is not a browser extension.
+	ErrBadOrigin = errors.New("origin is not a browser extension")
+)
 
-// persistedState is the JSON representation written to pairing.json.
+// maxCodeAttempts is how many wrong codes close the pairing window. With a
+// six-digit code this leaves a guesser a 5-in-a-million chance per window.
+const maxCodeAttempts = 5
+
+const stateFile = "pairing.json"
+
+// Client is one paired browser extension.
+type Client struct {
+	Origin   string `json:"origin"`
+	Name     string `json:"name"`
+	Token    string `json:"token"`
+	PairedAt int64  `json:"pairedAt"` // epoch ms
+}
+
 type persistedState struct {
-	Token          string   `json:"token"`
-	AllowedOrigins []string `json:"allowedOrigins"`
-	ClientName     string   `json:"clientName"`
+	Clients []Client `json:"clients"`
 }
 
-// Manager holds the pairing state for a companion daemon instance.
-// All exported methods are safe for concurrent use.
+// Manager holds the paired clients and the pairing window. Safe for concurrent use.
 type Manager struct {
-	mu              sync.Mutex
-	configDir       string
-	configAllowlist []string // origins from New args (never changes)
-	now             func() time.Time
+	mu        sync.Mutex
+	configDir string
+	now       func() time.Time
 
-	// Fields below are guarded by mu.
-	token         string
-	pairedOrigins []string // origins that have been granted this token
-	clientName    string
-	windowExpiry  time.Time // zero → closed
+	clients      []Client
+	windowExpiry time.Time // zero → closed
+	code         string
+	badAttempts  int
 }
 
-// New loads any persisted pairing state from configDir and returns a Manager.
-// allowedOrigins is the Origin allowlist for auto-pair (e.g.
-// []string{"chrome-extension://<id>"}); may be nil. A missing pairing.json is
-// treated as unpaired; a malformed file is also treated as unpaired (no crash).
-func New(configDir string, allowedOrigins []string) (*Manager, error) {
-	return NewWithClock(configDir, allowedOrigins, time.Now)
+// New loads the paired clients from configDir.
+func New(configDir string) (*Manager, error) {
+	return NewWithClock(configDir, time.Now)
 }
 
-// NewWithClock is like New but accepts an injectable clock so that
-// pairing-window-expiry tests are deterministic and fast.
-func NewWithClock(configDir string, allowedOrigins []string, now func() time.Time) (*Manager, error) {
-	m := &Manager{
-		configDir:       configDir,
-		configAllowlist: allowedOrigins,
-		now:             now,
-	}
+// NewWithClock is New with an injectable clock for tests.
+func NewWithClock(configDir string, now func() time.Time) (*Manager, error) {
+	m := &Manager{configDir: configDir, now: now}
 	if err := m.load(); err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
-// Paired reports whether a token has been issued (i.e. at least one origin has
-// successfully paired).
+// IsExtensionOrigin reports whether origin is a browser-extension origin. Web
+// pages and non-browser callers can never pair or be authorized.
+func IsExtensionOrigin(origin string) bool {
+	for _, scheme := range []string{"chrome-extension://", "moz-extension://"} {
+		if strings.HasPrefix(origin, scheme) && len(origin) > len(scheme) {
+			return true
+		}
+	}
+	return false
+}
+
+// Paired reports whether any client is paired.
 func (m *Manager) Paired() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.token != ""
+	return len(m.clients) > 0
 }
 
-// PairingOpen reports whether the pairing window is currently open.
+// IsPaired reports whether origin is a paired client.
+func (m *Manager) IsPaired(origin string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.find(origin) >= 0
+}
+
+// Clients returns the paired clients, oldest first, without their tokens.
+func (m *Manager) Clients() []Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]Client, len(m.clients))
+	for i, c := range m.clients {
+		c.Token = ""
+		out[i] = c
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].PairedAt < out[j].PairedAt })
+	return out
+}
+
+// PairingOpen reports whether a pairing window is currently open.
 func (m *Manager) PairingOpen() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.windowOpenLocked()
 }
 
-// OpenPairingWindow opens the pairing window for duration d from now. Used on
-// first run (when unpaired) and when the user clicks "Open pairing" on the
-// setup page.
-func (m *Manager) OpenPairingWindow(d time.Duration) {
+// OpenPairingWindow opens a pairing window for d and returns its code. If a
+// window is already open it is extended and keeps its code, so reloading the
+// setup page does not invalidate a code the user is in the middle of typing.
+func (m *Manager) OpenPairingWindow(d time.Duration) (code string, expires time.Time, err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if !m.windowOpenLocked() {
+		c, err := generateCode()
+		if err != nil {
+			return "", time.Time{}, err
+		}
+		m.code = c
+		m.badAttempts = 0
+	}
 	m.windowExpiry = m.now().Add(d)
+	return m.code, m.windowExpiry, nil
 }
 
 // ClosePairingWindow closes the pairing window immediately.
 func (m *Manager) ClosePairingWindow() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.windowExpiry = time.Time{}
+	m.closeWindowLocked()
 }
 
-// Authorize reports whether a data request bearing token from origin is
-// permitted. Both conditions must hold: the token must exactly match the stored
-// token (constant-time comparison) AND origin must be a previously paired
-// origin. Returns false immediately when unpaired.
+// Pair grants origin a new token if a window is open and code matches. Pairing
+// an origin again replaces its token. The window closes on success and after
+// maxCodeAttempts wrong codes.
+func (m *Manager) Pair(origin, clientName, code string) (string, error) {
+	if !IsExtensionOrigin(origin) {
+		return "", ErrBadOrigin
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if !m.windowOpenLocked() {
+		return "", ErrPairingClosed
+	}
+	if subtle.ConstantTimeCompare([]byte(code), []byte(m.code)) != 1 {
+		m.badAttempts++
+		if m.badAttempts >= maxCodeAttempts {
+			m.closeWindowLocked()
+		}
+		return "", ErrBadCode
+	}
+
+	token, err := generateToken()
+	if err != nil {
+		return "", err
+	}
+	prev := append([]Client(nil), m.clients...)
+	client := Client{Origin: origin, Name: clientName, Token: token, PairedAt: m.now().UnixMilli()}
+	if i := m.find(origin); i >= 0 {
+		m.clients[i] = client
+	} else {
+		m.clients = append(m.clients, client)
+	}
+	if err := m.save(); err != nil {
+		m.clients = prev // a failed save must not consume the window
+		return "", err
+	}
+	m.closeWindowLocked()
+	return token, nil
+}
+
+// Authorize reports whether token is origin's token.
 func (m *Manager) Authorize(origin, token string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.token == "" {
+	i := m.find(origin)
+	if i < 0 || token == "" {
 		return false
 	}
-	// Constant-time compare — length mismatch safely returns 0.
-	if subtle.ConstantTimeCompare([]byte(token), []byte(m.token)) != 1 {
-		return false
-	}
-	return m.hasPairedOrigin(origin)
+	return subtle.ConstantTimeCompare([]byte(token), []byte(m.clients[i].Token)) == 1
 }
 
-// Pair grants a token to a caller. It succeeds only when PairingOpen() == true
-// OR origin is on the configured allowlist. On success it:
-//   - generates a 256-bit token if one does not already exist (re-pairing the
-//     same origin is idempotent: the existing token is reused),
-//   - records origin in the set of paired origins (deduplicated),
-//   - persists state to disk,
-//   - closes the pairing window, and
-//   - returns the token.
-//
-// On failure it returns ("", ErrPairingClosed). No token is leaked in error
-// messages.
-func (m *Manager) Pair(origin, clientName string) (string, error) {
+// Proof returns HMAC-SHA256(origin's token, nonce) in hex, or "" when origin
+// is not paired. A client checks it before sending its token, so something
+// else that has taken the companion's port cannot collect tokens.
+func (m *Manager) Proof(origin, nonce string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
-	if !m.windowOpenLocked() && !m.isAllowlisted(origin) {
-		return "", ErrPairingClosed
+	i := m.find(origin)
+	if i < 0 || nonce == "" {
+		return ""
 	}
+	mac := hmac.New(sha256.New, []byte(m.clients[i].Token))
+	mac.Write([]byte(nonce))
+	return hex.EncodeToString(mac.Sum(nil))
+}
 
-	// Snapshot mutable fields so we can restore them atomically if save fails.
-	// This ensures a disk error cannot silently consume the pairing window or
-	// leave an in-memory token that was never persisted.
-	snapToken := m.token
-	snapClientName := m.clientName
-	snapOrigins := m.pairedOrigins
-	snapWindowExpiry := m.windowExpiry
-
-	// Mint a token on first pair; reuse the existing one thereafter so that
-	// multiple browsers share the same token and re-pairing is idempotent.
-	if m.token == "" {
-		tok, err := generateToken()
-		if err != nil {
-			return "", err
-		}
-		m.token = tok
-		m.clientName = clientName
+// Revoke removes origin's pairing. Revoking an unknown origin is a no-op.
+func (m *Manager) Revoke(origin string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	i := m.find(origin)
+	if i < 0 {
+		return nil
 	}
-
-	// Record origin (deduplicated).
-	if !m.hasPairedOrigin(origin) {
-		m.pairedOrigins = append(m.pairedOrigins, origin)
-	}
-
-	// Close the window — a deliberate user action is consumed on success.
-	m.windowExpiry = time.Time{}
-
+	prev := append([]Client(nil), m.clients...)
+	m.clients = append(m.clients[:i], m.clients[i+1:]...)
 	if err := m.save(); err != nil {
-		// Roll back all mutations so the Manager is exactly as it was before
-		// this call: PairingOpen()/Paired()/Authorize() must be unchanged.
-		m.token = snapToken
-		m.clientName = snapClientName
-		m.pairedOrigins = snapOrigins
-		m.windowExpiry = snapWindowExpiry
-		return "", err
-	}
-	return m.token, nil
-}
-
-// Unpair clears the token, paired origins, and removes the persisted file.
-// Calling Unpair on an already-unpaired Manager is a no-op (no error).
-func (m *Manager) Unpair() error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.token = ""
-	m.pairedOrigins = nil
-	m.clientName = ""
-	m.windowExpiry = time.Time{}
-
-	path := filepath.Join(m.configDir, "pairing.json")
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		m.clients = prev
 		return err
 	}
 	return nil
 }
 
-// ---------------------------------------------------------------------------
-// Internal helpers (all called with m.mu held unless noted)
-// ---------------------------------------------------------------------------
+func (m *Manager) find(origin string) int {
+	if origin == "" {
+		return -1
+	}
+	for i, c := range m.clients {
+		if c.Origin == origin {
+			return i
+		}
+	}
+	return -1
+}
 
 func (m *Manager) windowOpenLocked() bool {
 	return !m.windowExpiry.IsZero() && m.now().Before(m.windowExpiry)
 }
 
-func (m *Manager) isAllowlisted(origin string) bool {
-	for _, o := range m.configAllowlist {
-		if o == origin {
-			return true
-		}
-	}
-	return false
+func (m *Manager) closeWindowLocked() {
+	m.windowExpiry = time.Time{}
+	m.code = ""
+	m.badAttempts = 0
 }
 
-func (m *Manager) hasPairedOrigin(origin string) bool {
-	for _, o := range m.pairedOrigins {
-		if o == origin {
-			return true
-		}
-	}
-	return false
-}
-
-// load reads pairing.json from configDir. Missing → unpaired (no error).
-// Malformed → unpaired (no error, no crash).
+// load reads the state file. A missing, unreadable-as-JSON or old-format file
+// means "nobody is paired"; entries that are not extension origins are dropped.
 func (m *Manager) load() error {
-	path := filepath.Join(m.configDir, "pairing.json")
-	data, err := os.ReadFile(path)
+	data, err := os.ReadFile(filepath.Join(m.configDir, stateFile))
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil
@@ -229,41 +268,39 @@ func (m *Manager) load() error {
 	}
 	var s persistedState
 	if err := json.Unmarshal(data, &s); err != nil {
-		// Malformed file: treat as unpaired.
 		return nil
 	}
-	if s.Token != "" {
-		m.token = s.Token
-		m.pairedOrigins = s.AllowedOrigins
-		m.clientName = s.ClientName
+	for _, c := range s.Clients {
+		if IsExtensionOrigin(c.Origin) && c.Token != "" {
+			m.clients = append(m.clients, c)
+		}
 	}
 	return nil
 }
 
-// save writes current state to pairing.json with 0600 permissions.
-// Must be called with m.mu held.
 func (m *Manager) save() error {
 	if err := os.MkdirAll(m.configDir, 0700); err != nil {
 		return err
 	}
-	s := persistedState{
-		Token:          m.token,
-		AllowedOrigins: m.pairedOrigins,
-		ClientName:     m.clientName,
-	}
-	data, err := json.Marshal(s)
+	data, err := json.Marshal(persistedState{Clients: m.clients})
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(m.configDir, "pairing.json"), data, 0600)
+	return os.WriteFile(filepath.Join(m.configDir, stateFile), data, 0600)
 }
 
-// generateToken returns a cryptographically random 256-bit token encoded as
-// lowercase hex (64 characters).
 func generateToken() (string, error) {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+func generateCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
 }

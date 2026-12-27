@@ -6,6 +6,8 @@ import (
 	"context"
 	"io"
 	"os/exec"
+
+	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/proc"
 )
 
 // Runner abstracts command execution so backends can be tested without shelling
@@ -21,7 +23,9 @@ type ExecRunner struct{}
 
 // Run executes name with the given args and returns its stdout.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
-	return exec.CommandContext(ctx, name, args...).Output()
+	cmd := exec.CommandContext(ctx, name, args...)
+	proc.Hide(cmd)
+	return cmd.Output()
 }
 
 // RunCapped executes name with the given args and returns at most maxRecords
@@ -32,6 +36,7 @@ func (ExecRunner) RunCapped(ctx context.Context, maxRecords int, sep byte, name 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, name, args...)
+	proc.Hide(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err

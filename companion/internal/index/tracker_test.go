@@ -43,8 +43,8 @@ func TestTracker_Capabilities(t *testing.T) {
 	if caps.PathScope {
 		t.Error("PathScope should be false")
 	}
-	if !caps.Content {
-		t.Error("Content should be true")
+	if caps.Content {
+		t.Error("Content should be false")
 	}
 }
 

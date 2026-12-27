@@ -28,6 +28,7 @@ export type CompanionOs = "linux" | "windows" | "macos" | "android";
 export type ErrorCode =
   | "unauthorized"
   | "pairing_closed"
+  | "bad_code"
   | "bad_request"
   | "indexer_unavailable"
   | "unsupported_mode"
@@ -77,8 +78,11 @@ export interface PingResponse {
   version: string;
   protocolVersion: number;
   os: CompanionOs;
+  /** Whether the calling extension (by Origin) is paired. */
   paired: boolean;
   pairingOpen: boolean;
+  /** HMAC-SHA256(caller's token, ?c= nonce), hex. Present only when paired and a nonce was sent. */
+  proof?: string;
   defaultIndexer: string;
   indexers: IndexerInfo[];
 }
@@ -121,6 +125,8 @@ export interface FileResult {
   modifiedAt: number;
   score: number;
   iconHint?: string;
+  /** True when the file matched on its contents rather than its name or path. */
+  matchedContent?: boolean;
 }
 
 export interface SearchResponse {

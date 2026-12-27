@@ -1,11 +1,12 @@
 package server
 
 import (
-	"encoding/json"
+	"context"
 	"errors"
 	"net/http"
 	"os"
-	"time"
+	"path/filepath"
+	"strings"
 
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/index"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/pairing"
@@ -13,18 +14,24 @@ import (
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/query"
 )
 
-// handlePing serves GET /v1/ping.
-// No authentication required. Returns companion metadata and indexer/pairing
-// state so the extension can decide whether setup is needed.
+// handlePing serves GET or POST /v1/ping[?c=<nonce>].
+//
+// No authentication. "paired" describes the caller's own Origin, so nothing is
+// revealed about other clients. With a nonce, a paired caller also gets a
+// proof (see protocol.PingResponse.Proof).
 func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 	defaultID := ""
 	if d := s.deps.Registry.Default(); d != nil {
 		defaultID = d.ID()
 	}
-
 	indexers := s.deps.Registry.Infos()
 	if indexers == nil {
 		indexers = []protocol.IndexerInfo{}
+	}
+	origin := r.Header.Get("Origin")
+	nonce := r.URL.Query().Get("c")
+	if len(nonce) > 128 {
+		nonce = ""
 	}
 
 	writeJSON(w, http.StatusOK, protocol.PingResponse{
@@ -32,142 +39,177 @@ func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
 		Version:         s.deps.Version,
 		ProtocolVersion: protocol.ProtocolVersion,
 		OS:              s.deps.OS,
-		Paired:          s.deps.Pairing.Paired(),
+		Paired:          s.deps.Pairing.IsPaired(origin),
 		PairingOpen:     s.deps.Pairing.PairingOpen(),
 		DefaultIndexer:  defaultID,
 		Indexers:        indexers,
+		Proof:           s.deps.Pairing.Proof(origin, nonce),
 	})
 }
 
-// handlePair serves POST /v1/pair.
-// No bearer token is required — pairing IS how the extension obtains one.
-// Reads the Origin header and a PairRequest body.
-// Success → 200 PairResponse{Token}.
-// ErrPairingClosed → 403 pairing_closed.
-// Bad JSON → 400 bad_request.
+// handlePair serves POST /v1/pair with {clientName, code}.
+//
+// The caller must be a browser extension (by Origin) and must present the code
+// from the setup page while the pairing window is open.
+//
+//	not an extension → 403 unauthorized
+//	window closed    → 403 pairing_closed
+//	wrong code       → 403 bad_code
 func (s *Server) handlePair(w http.ResponseWriter, r *http.Request) {
-	var req protocol.PairRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "invalid JSON body")
-		return
-	}
-
 	origin := r.Header.Get("Origin")
-	token, err := s.deps.Pairing.Pair(origin, req.ClientName)
-	if err != nil {
-		if errors.Is(err, pairing.ErrPairingClosed) {
-			writeErr(w, http.StatusForbidden, protocol.ErrPairingClosed, "pairing window is closed")
-			return
-		}
+	if !pairing.IsExtensionOrigin(origin) {
+		writeErr(w, http.StatusForbidden, protocol.ErrUnauthorized, "only a browser extension can pair")
+		return
+	}
+	var req protocol.PairRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if len(req.ClientName) > 100 {
+		req.ClientName = req.ClientName[:100]
+	}
+
+	token, err := s.deps.Pairing.Pair(origin, req.ClientName, strings.TrimSpace(req.Code))
+	switch {
+	case err == nil:
+		// The token is returned only in the response body — never logged.
+		writeJSON(w, http.StatusOK, protocol.PairResponse{Token: token})
+	case errors.Is(err, pairing.ErrPairingClosed):
+		writeErr(w, http.StatusForbidden, protocol.ErrPairingClosed, "pairing is not open; open the companion's setup page to get a code")
+	case errors.Is(err, pairing.ErrBadCode):
+		writeErr(w, http.StatusForbidden, protocol.ErrBadCode, "that code does not match the one on the companion's setup page")
+	case errors.Is(err, pairing.ErrBadOrigin):
+		writeErr(w, http.StatusForbidden, protocol.ErrUnauthorized, "only a browser extension can pair")
+	default:
 		writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "pairing failed")
-		return
 	}
-	// Token is returned only in the response body — never written to a log.
-	writeJSON(w, http.StatusOK, protocol.PairResponse{Token: token})
 }
 
-// handlePairingOpen serves POST /v1/pairing/open.
-// No authentication required — this endpoint is triggered from the localhost
-// /setup page only. It opens the pairing window for 5 minutes.
+// handleSearch serves POST /v1/search. Auth required.
 //
-// Security note: opening the window alone grants nothing. A deliberate POST
-// /v1/pair from the browser extension (with its Origin) is still required to
-// obtain a token.
-//
-// Cross-origin guard (defense-in-depth): when Sec-Fetch-Site is present and
-// is neither "same-origin" nor "none", reject with 403. This prevents
-// arbitrary web pages from silently triggering the pairing UI via a
-// cross-origin POST. Non-browser callers (curl, first-run setup flow) omit
-// Sec-Fetch-Site entirely and are allowed through for compatibility. The
-// /setup page's own fetch('/v1/pairing/open') is same-origin (both served
-// from 127.0.0.1) so it is unaffected.
-func (s *Server) handlePairingOpen(w http.ResponseWriter, r *http.Request) {
-	if sfs := r.Header.Get("Sec-Fetch-Site"); sfs != "" && sfs != "same-origin" && sfs != "none" {
-		writeErr(w, http.StatusForbidden, protocol.ErrUnauthorized, "cross-site requests are not allowed")
-		return
-	}
-	s.deps.Pairing.OpenPairingWindow(5 * time.Minute)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-// handleSearch serves POST /v1/search.
-// Auth required: Authorization: Bearer <token> + matching Origin header.
-//
-// The query is pre-validated with query.Parse before calling the provider so
-// that parse failures surface as 400 bad_request rather than 500 internal.
-// Error mapping:
-//
-//	parse error      → 400 bad_request
-//	ErrNoIndexer     → 503 indexer_unavailable
-//	other errors     → 500 internal
+//	oversized or unparsable query → 400 bad_request
+//	no indexer                    → 503 indexer_unavailable
+//	took too long                 → 504 internal
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) {
 		return
 	}
-
 	var req protocol.SearchRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "invalid JSON body")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
-
-	// Pre-validate the query to catch parse errors before calling the provider.
+	if len(req.Query) > maxQueryBytes {
+		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "query is too long")
+		return
+	}
+	switch req.QueryMode {
+	case "":
+		req.QueryMode = query.ModeSimple
+	case query.ModeSimple, query.ModeWildcard, query.ModeRegex:
+	default:
+		writeErr(w, http.StatusBadRequest, protocol.ErrUnsupportedMode, "queryMode must be simple, wildcard or regex")
+		return
+	}
+	// Pre-validate so a bad query is a 400, not a 500.
 	if _, err := query.Parse(req.Query, req.QueryMode); err != nil {
 		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, err.Error())
 		return
 	}
+	if req.PageSize <= 0 {
+		req.PageSize = defaultPage
+	}
+	if req.PageSize > maxPageSize {
+		req.PageSize = maxPageSize
+	}
+	if req.Page < 0 {
+		req.Page = 0
+	}
 
-	resp, err := s.deps.Registry.Search(r.Context(), req)
+	ctx, cancel := context.WithTimeout(r.Context(), searchTimeout)
+	defer cancel()
+	resp, err := s.deps.Registry.Search(ctx, req)
 	if err != nil {
 		switch {
 		case errors.Is(err, index.ErrNoIndexer):
 			writeErr(w, http.StatusServiceUnavailable, protocol.ErrIndexerUnavailable, "no file indexer available")
+		case errors.Is(err, index.ErrQueryTooBroad):
+			writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, err.Error())
+		case ctx.Err() != nil:
+			writeErr(w, http.StatusGatewayTimeout, protocol.ErrInternal, "search took too long")
 		default:
 			writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "search failed")
 		}
 		return
 	}
-
+	s.rememberResults(resp.Results)
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// handleOpen serves POST /v1/open.
-// Auth required. Rejects with 400 if Path is empty or does not exist on disk.
-// Calls Opener.Open or Opener.Reveal according to the Reveal field.
-// Success → 200 OpenResponse{OK: true}.
-// Opener error → 500 internal.
+// handleOpen serves POST /v1/open. Auth required.
+//
+// Only a path this companion recently returned from a search can be opened.
+// A file that would run code when opened (see isLaunchable) is revealed in the
+// file manager instead, so opening a search result never executes it.
 func (s *Server) handleOpen(w http.ResponseWriter, r *http.Request) {
 	if !s.requireAuth(w, r) {
 		return
 	}
-
 	var req protocol.OpenRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "invalid JSON body")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
-
 	if req.Path == "" {
 		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "path is required")
 		return
 	}
-
-	if _, err := os.Stat(req.Path); err != nil {
+	// Checked before touching the filesystem: stat-ing a network path would
+	// already contact the remote host.
+	if !filepath.IsAbs(req.Path) || isNetworkPath(req.Path) || !s.wasReturned(req.Path) {
+		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "path is not a recent search result")
+		return
+	}
+	info, err := os.Stat(req.Path)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, protocol.ErrBadRequest, "path does not exist or is not accessible")
 		return
 	}
 
-	var err error
-	if req.Reveal {
+	if req.Reveal || isLaunchable(req.Path, info) {
 		err = s.deps.Opener.Reveal(req.Path)
 	} else {
 		err = s.deps.Opener.Open(req.Path)
 	}
-
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, protocol.ErrInternal, "open failed")
 		return
 	}
-
 	writeJSON(w, http.StatusOK, protocol.OpenResponse{OK: true})
+}
+
+// isNetworkPath reports whether path is a UNC or device path.
+func isNetworkPath(path string) bool {
+	return strings.HasPrefix(path, `\\`) || strings.HasPrefix(path, "//")
+}
+
+// launchableExts are file types whose default "open" action runs code.
+var launchableExts = map[string]bool{
+	// Windows
+	".exe": true, ".com": true, ".bat": true, ".cmd": true, ".scr": true, ".pif": true,
+	".msi": true, ".msp": true, ".lnk": true, ".url": true, ".ps1": true, ".vbs": true,
+	".vbe": true, ".js": true, ".jse": true, ".wsf": true, ".wsh": true, ".hta": true,
+	".cpl": true, ".reg": true, ".jar": true,
+	// macOS
+	".app": true, ".command": true, ".terminal": true, ".tool": true, ".workflow": true,
+	".action": true, ".scpt": true, ".pkg": true, ".prefpane": true,
+	// Linux
+	".desktop": true, ".sh": true, ".appimage": true, ".run": true,
+}
+
+// isLaunchable reports whether opening path would execute it.
+func isLaunchable(path string, info os.FileInfo) bool {
+	if launchableExts[strings.ToLower(filepath.Ext(path))] {
+		return true
+	}
+	// A Unix file with an execute bit and no extension is a program or script.
+	return !info.IsDir() && filepath.Ext(path) == "" && info.Mode().Perm()&0o111 != 0 && os.PathSeparator == '/'
 }

@@ -14,8 +14,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   discover,
   pair,
-  openPairingWindow,
   search,
+  _trustAnyTokenForTest,
+  _resetTrustForTest,
   openFile,
   CompanionError,
   DISCOVERY_PORTS,
@@ -197,9 +198,7 @@ describe("discover", () => {
     expect(result!.port).toBe(7333);
   });
 
-  it("returns null when companion protocolVersion is below MIN_PROTOCOL_VERSION", async () => {
-    // Companion responds with a protocolVersion below the minimum — even though
-    // the HTTP call succeeded, discover() must treat it as not usable (returns null).
+  it("reports a companion below MIN_PROTOCOL_VERSION as too old instead of hiding it", async () => {
     const oldPing: PingResponse = { ...PING, protocolVersion: MIN_PROTOCOL_VERSION - 1 };
     stubFetch(async (url) => {
       if (url.includes(":7333/")) {
@@ -210,7 +209,14 @@ describe("discover", () => {
 
     const result = await discover();
 
-    expect(result).toBeNull();
+    expect(result).not.toBeNull();
+    expect(result!.compat).toBe("companionTooOld");
+    expect(result!.verified).toBe(false);
+  });
+
+  it("ignores something on the port that is not the companion", async () => {
+    stubFetch(async () => new Response(JSON.stringify({ hello: "world" }), { status: 200 }));
+    expect(await discover()).toBeNull();
   });
 
   it("accepts companion with exactly MIN_PROTOCOL_VERSION", async () => {
@@ -241,7 +247,7 @@ describe("pair", () => {
     restoreFetch();
   });
 
-  it("POSTs {clientName} to /v1/pair and returns the token", async () => {
+  it("POSTs {clientName, code} to /v1/pair and returns the token", async () => {
     let capturedUrl = "";
     let capturedInit: RequestInit = {};
 
@@ -251,13 +257,14 @@ describe("pair", () => {
       return new Response(JSON.stringify({ token: "tok-abc123" }), { status: 200 });
     });
 
-    const token = await pair(7333, "Fast Travel (Chrome)");
+    const token = await pair(7333, "Fast Travel (Chrome)", "123456");
 
     expect(token).toBe("tok-abc123");
     expect(capturedUrl).toBe("http://127.0.0.1:7333/v1/pair");
     expect(capturedInit.method).toBe("POST");
     expect(JSON.parse(capturedInit.body as string)).toEqual({
       clientName: "Fast Travel (Chrome)",
+      code: "123456",
     });
   });
 
@@ -270,7 +277,7 @@ describe("pair", () => {
     );
 
     try {
-      await pair(7333, "X");
+      await pair(7333, "X", "123456");
       expect.fail("Should have thrown");
     } catch (e) {
       expect(e).toBeInstanceOf(CompanionError);
@@ -283,7 +290,7 @@ describe("pair", () => {
     stubFetch(async () => new Response(null, { status: 403 }));
 
     try {
-      await pair(7333, "X");
+      await pair(7333, "X", "123456");
       expect.fail("Should have thrown");
     } catch (e) {
       expect(e).toBeInstanceOf(CompanionError);
@@ -297,7 +304,7 @@ describe("pair", () => {
     });
 
     try {
-      await pair(7333, "X");
+      await pair(7333, "X", "123456");
       expect.fail("Should have thrown");
     } catch (e) {
       expect(e).toBeInstanceOf(CompanionError);
@@ -314,48 +321,11 @@ describe("pair", () => {
     );
 
     try {
-      await pair(7333, "X");
+      await pair(7333, "X", "123456");
       expect.fail("Should have thrown");
     } catch (e) {
       expect(e).toBeInstanceOf(CompanionError);
       expect((e as CompanionError).code).toBe("internal");
-    }
-  });
-});
-
-// ── openPairingWindow() ──────────────────────────────────────────────────────
-
-describe("openPairingWindow", () => {
-  beforeEach(() => {
-    installStorage();
-  });
-
-  afterEach(() => {
-    restoreFetch();
-  });
-
-  it("POSTs to /v1/pairing/open and resolves on 200", async () => {
-    let capturedUrl = "";
-    stubFetch(async (url) => {
-      capturedUrl = url;
-      return new Response(null, { status: 200 });
-    });
-
-    await expect(openPairingWindow(7333)).resolves.toBeUndefined();
-    expect(capturedUrl).toBe("http://127.0.0.1:7333/v1/pairing/open");
-  });
-
-  it("network failure → CompanionError with code network", async () => {
-    stubFetch(async () => {
-      throw new Error("network");
-    });
-
-    try {
-      await openPairingWindow(7333);
-      expect.fail("Should have thrown");
-    } catch (e) {
-      expect(e).toBeInstanceOf(CompanionError);
-      expect((e as CompanionError).code).toBe("network");
     }
   });
 });
@@ -365,6 +335,9 @@ describe("openPairingWindow", () => {
 describe("search", () => {
   beforeEach(() => {
     installStorage();
+    // These tests exercise the request itself; treat the port as already verified.
+    _resetTrustForTest();
+    _trustAnyTokenForTest(7333);
   });
 
   afterEach(() => {
@@ -494,6 +467,9 @@ describe("search", () => {
 describe("openFile", () => {
   beforeEach(() => {
     installStorage();
+    // These tests exercise the request itself; treat the port as already verified.
+    _resetTrustForTest();
+    _trustAnyTokenForTest(7333);
   });
 
   afterEach(() => {
@@ -578,5 +554,82 @@ describe("openFile", () => {
       expect((e as CompanionError).code).toBe("unauthorized");
       expect((e as CompanionError).message).toBe("Unauthorized");
     }
+  });
+});
+
+// ── Companion identity verification ──────────────────────────────────────────
+
+async function hmacHex(key: string, msg: string): Promise<string> {
+  const enc = new TextEncoder();
+  const k = await crypto.subtle.importKey("raw", enc.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const sig = await crypto.subtle.sign("HMAC", k, enc.encode(msg));
+  return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+/** A fake daemon on `port` that holds `token` (or none) and records what it is sent. */
+function daemon(port: number, token: string | null, seen: { auth: string[] }) {
+  return async (url: string, init: RequestInit = {}): Promise<Response | null> => {
+    if (!url.includes(`:${port}/`)) return null;
+    const auth = (init.headers as Record<string, string> | undefined)?.Authorization;
+    if (auth) seen.auth.push(auth);
+    if (url.includes("/v1/ping")) {
+      const nonce = new URL(url).searchParams.get("c");
+      const proof = token && nonce ? await hmacHex(token, nonce) : undefined;
+      return new Response(JSON.stringify({ ...PING, paired: token !== null, proof }), { status: 200 });
+    }
+    return new Response(JSON.stringify(SEARCH_RESP), { status: 200 });
+  };
+}
+
+describe("companion identity verification", () => {
+  afterEach(() => {
+    restoreFetch();
+    _resetTrustForTest();
+  });
+
+  it("discover() marks the companion verified only when its proof matches our token", async () => {
+    installStorage({ "fast-travel-local-search-prefs": { token: "our-token", port: 7333 } });
+    const seen = { auth: [] as string[] };
+    const real = daemon(7333, "our-token", seen);
+    stubFetch(async (url, init) => (await real(url, init)) ?? Promise.reject(new Error("unreachable")));
+
+    const result = await discover();
+    expect(result).toMatchObject({ port: 7333, verified: true, compat: "ok" });
+    expect(seen.auth).toEqual([]); // verification never sends the token
+  });
+
+  it("prefers the real companion on a later port over an impostor on an earlier one", async () => {
+    installStorage({ "fast-travel-local-search-prefs": { token: "our-token", port: 7333 } });
+    const impostorSeen = { auth: [] as string[] };
+    const realSeen = { auth: [] as string[] };
+    const impostor = daemon(7333, null, impostorSeen);
+    const real = daemon(7335, "our-token", realSeen);
+    stubFetch(async (url, init) => (await impostor(url, init)) ?? (await real(url, init)) ?? Promise.reject(new Error("unreachable")));
+
+    const result = await discover();
+    expect(result).toMatchObject({ port: 7335, verified: true });
+
+    await search(7335, "our-token", SEARCH_REQ);
+    expect(realSeen.auth).toEqual(["Bearer our-token"]);
+    expect(impostorSeen.auth).toEqual([]);
+  });
+
+  it("search() and openFile() never send the token to a daemon that cannot prove it holds it", async () => {
+    installStorage();
+    const seen = { auth: [] as string[] };
+    const impostor = daemon(7333, "some-other-token", seen);
+    stubFetch(async (url, init) => (await impostor(url, init)) ?? Promise.reject(new Error("unreachable")));
+
+    await expect(search(7333, "our-token", SEARCH_REQ)).rejects.toMatchObject({ code: "unauthorized" });
+    await expect(openFile(7333, "our-token", "/x")).rejects.toMatchObject({ code: "unauthorized" });
+    expect(seen.auth).toEqual([]);
+  });
+
+  it("a dead port is a network error, not an authorization error", async () => {
+    installStorage();
+    stubFetch(async () => {
+      throw new Error("connection refused");
+    });
+    await expect(search(7333, "our-token", SEARCH_REQ)).rejects.toMatchObject({ code: "network" });
   });
 });

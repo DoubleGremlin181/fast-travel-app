@@ -134,7 +134,7 @@ function validateIndexerInfo(idx, path, errors) {
 }
 
 // --- PingResponse validator ---
-const PING_KEYS = new Set(["name", "version", "protocolVersion", "os", "paired", "pairingOpen", "defaultIndexer", "indexers"]);
+const PING_KEYS = new Set(["name", "version", "protocolVersion", "os", "paired", "pairingOpen", "defaultIndexer", "indexers", "proof"]);
 
 function validatePingResponse(ping, path, errors) {
   if (!isObject(ping)) { errors.push(`${path}: must be an object`); return; }
@@ -255,7 +255,7 @@ function validateSearchRequest(req, path, errors) {
 }
 
 // --- FileResult validator ---
-const FILE_RESULT_KEYS = new Set(["id", "name", "path", "dir", "ext", "mime", "type", "size", "createdAt", "modifiedAt", "score", "iconHint"]);
+const FILE_RESULT_KEYS = new Set(["id", "name", "path", "dir", "ext", "mime", "type", "size", "createdAt", "modifiedAt", "score", "iconHint", "matchedContent"]);
 
 function validateFileResult(result, path, errors) {
   if (!isObject(result)) { errors.push(`${path}: must be an object`); return; }

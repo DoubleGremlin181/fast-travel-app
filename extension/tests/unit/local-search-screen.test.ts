@@ -233,36 +233,30 @@ describe("contentAvailable", () => {
 // ── deriveStatus ──────────────────────────────────────────────────────────────
 
 describe("deriveStatus", () => {
-  it("returns 'notFound' when discover result is null and no previous port", () => {
+  const found = (verified: boolean, compat: "ok" | "companionTooOld" | "extensionTooOld" = "ok") => ({ verified, compat });
+
+  it("returns 'notFound' when nothing answers and this browser was never paired", () => {
     expect(deriveStatus(null, {})).toBe("notFound");
+    // A cached port alone (seen once, never paired) is still "not found".
+    expect(deriveStatus(null, { port: 7333 })).toBe("notFound");
   });
 
-  it("returns 'notFound' when discover result is null and port is undefined", () => {
-    expect(deriveStatus(null, { port: undefined })).toBe("notFound");
+  it("returns 'disconnected' when nothing answers but this browser was paired", () => {
+    expect(deriveStatus(null, { port: 7333, token: "tok" })).toBe("disconnected");
   });
 
-  it("returns 'disconnected' when discover result is null but a previous port is stored", () => {
-    expect(deriveStatus(null, { port: 7333 })).toBe("disconnected");
+  it("returns 'connected' only when the companion proved our token", () => {
+    expect(deriveStatus(found(true), { port: 7333, token: "tok" })).toBe("connected");
   });
 
-  it("returns 'unpaired' when companion is found but ping.paired is false", () => {
-    const result = { port: 7333, ping: { ...PING_BASE, paired: false } };
-    expect(deriveStatus(result, {})).toBe("unpaired");
+  it("returns 'unpaired' when a companion answers without proving our token", () => {
+    expect(deriveStatus(found(false), {})).toBe("unpaired");
+    // Companion was reset, or something else is on the port: re-pair needed.
+    expect(deriveStatus(found(false), { port: 7333, token: "tok-old" })).toBe("unpaired");
   });
 
-  it("returns 'unpaired' when companion is paired but we have no stored token", () => {
-    const result = { port: 7333, ping: { ...PING_BASE, paired: true } };
-    expect(deriveStatus(result, { port: 7333 })).toBe("unpaired");
-  });
-
-  it("returns 'connected' when companion is paired and we have a stored token", () => {
-    const result = { port: 7333, ping: { ...PING_BASE, paired: true } };
-    expect(deriveStatus(result, { port: 7333, token: "tok-abc" })).toBe("connected");
-  });
-
-  it("returns 'unpaired' when companion reports paired:false even if we have a stored token (re-pair needed)", () => {
-    // Companion was reset; our old token is now invalid.
-    const result = { port: 7333, ping: { ...PING_BASE, paired: false } };
-    expect(deriveStatus(result, { port: 7333, token: "tok-old" })).toBe("unpaired");
+  it("reports protocol mismatches before anything else", () => {
+    expect(deriveStatus(found(true, "companionTooOld"), { token: "t" })).toBe("companionTooOld");
+    expect(deriveStatus(found(false, "extensionTooOld"), {})).toBe("extensionTooOld");
   });
 });

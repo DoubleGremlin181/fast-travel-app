@@ -100,7 +100,13 @@ func (p *PlocateIndexer) Capabilities() protocol.Capabilities {
 //
 // All paths from stdout are normalized and deduplicated. Paths that fail
 // Normalize (stale index entries) are silently dropped.
-func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode, _ protocol.SearchRequest) ([]protocol.FileResult, bool, error) {
+func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode, req protocol.SearchRequest) ([]protocol.FileResult, bool, error) {
+	// Every match lies under pathPrefix, so it can narrow the lookup too.
+	var scope []string
+	if prefix := req.Filters.PathPrefix; prefix != "" {
+		scope = []string{prefix}
+	}
+
 	if pat, ok := RegexPattern(ast); ok {
 		seeds, broad := RegexSeeds(pat)
 		if broad {
@@ -111,10 +117,7 @@ func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode
 		}
 		var all []string
 		for _, seed := range seeds {
-			paths, _, err := p.candidates(ctx, seed)
-			if err != nil {
-				return nil, true, err
-			}
+			paths, _ := p.candidates(ctx, append([]string{seed}, scope...))
 			all = append(all, paths...)
 		}
 		// degraded=true: results are candidates from a substring superset query,
@@ -122,19 +125,17 @@ func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode
 		return normalizeAndDedupe(all), true, nil
 	}
 
-	// Substring mode: one lookup per OR branch with a resolvable seed.
+	// Substring mode: one lookup per OR branch, requiring all of the branch's
+	// literals at once.
 	var all []string
 	degraded := false
 	for _, branch := range ORBranches(ast) {
-		seed, ok := PositiveSeed(branch)
-		if !ok {
+		literals := PositiveLiterals(branch, plocateMaxPatterns)
+		if len(literals) == 0 {
 			// No positive literal anchor (e.g. pure negation); skip this branch.
 			continue
 		}
-		paths, capped, err := p.candidates(ctx, seed)
-		if err != nil {
-			continue
-		}
+		paths, capped := p.candidates(ctx, append(literals, scope...))
 		if capped {
 			// Cap hit: the index returned exactly the limit, so results may be
 			// incomplete. Signal degraded so the count is not presented as exact.
@@ -145,27 +146,39 @@ func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode
 	return normalizeAndDedupe(all), degraded, nil
 }
 
-// candidates returns the paths containing seed (case-insensitively): first
-// those under Home, when it is set, then those anywhere on disk. capped reports
-// whether either lookup filled its limit. A failing home lookup is ignored — the
-// whole-disk lookup still answers — but a failing whole-disk lookup is an error.
-func (p *PlocateIndexer) candidates(ctx context.Context, seed string) (paths []string, capped bool, err error) {
-	pattern := plocatePattern(seed)
+// plocateMaxPatterns bounds how many literals are ANDed in one lookup.
+const plocateMaxPatterns = 6
+
+// candidates returns the paths containing every literal (case-insensitively):
+// first those under Home, when it is set, then those anywhere on disk. capped
+// reports whether either lookup filled its limit.
+//
+// A lookup that fails counts as "no results": locate exits non-zero when
+// nothing matches, which is not an error for a search.
+func (p *PlocateIndexer) candidates(ctx context.Context, literals []string) (paths []string, capped bool) {
+	patterns := make([]string, len(literals))
+	for i, l := range literals {
+		patterns[i] = plocatePattern(l)
+	}
+	base := []string{"-i"}
+	if len(patterns) > 1 {
+		base = append(base, "-A") // a path must match every pattern
+	}
 	if p.Home != "" {
 		home := plocatePattern(strings.TrimRight(p.Home, "/") + "/")
-		// -A: a path must match every pattern, i.e. lie under Home and contain seed.
-		out, herr := p.runner.Run(ctx, p.Bin, "-i", "-A", "-l", plocateHomeLimit, "--", pattern, home)
-		if herr == nil {
+		args := append([]string{"-i", "-A", "-l", plocateHomeLimit, "--"}, append(append([]string(nil), patterns...), home)...)
+		if out, err := p.runner.Run(ctx, p.Bin, args...); err == nil {
 			paths = parsePlocatePaths(out)
 			capped = len(paths) >= plocateHomeLimitN
 		}
 	}
-	out, err := p.runner.Run(ctx, p.Bin, "-i", "-l", plocateLimit, "--", pattern)
+	args := append(append(base, "-l", plocateLimit, "--"), patterns...)
+	out, err := p.runner.Run(ctx, p.Bin, args...)
 	if err != nil {
-		return nil, false, err
+		return paths, capped
 	}
 	all := parsePlocatePaths(out)
-	return append(paths, all...), capped || len(all) >= plocateLimitN, nil
+	return append(paths, all...), capped || len(all) >= plocateLimitN
 }
 
 // plocatePattern turns a literal into a locate pattern that matches it as a

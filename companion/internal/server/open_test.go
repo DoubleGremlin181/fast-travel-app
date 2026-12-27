@@ -31,17 +31,15 @@ func TestOpenCommand_Linux_Reveal(t *testing.T) {
 }
 
 func TestOpenCommand_Windows_Open(t *testing.T) {
-	path := `C:\Users\user\Documents\file.txt`
+	// A legal file name full of cmd.exe metacharacters must reach the shell
+	// handler as one argument and never pass through cmd.
+	path := `C:\Users\user\Downloads\a&calc.exe&%TEMP%^.txt`
 	name, args := openCommand("windows", path, false)
-	if name != "cmd" {
-		t.Errorf("name: got %q, want %q", name, "cmd")
+	if name != "rundll32" {
+		t.Errorf("name: got %q, want rundll32 (not cmd)", name)
 	}
-	// Expect: cmd /c start "" <path>
-	if len(args) != 4 {
-		t.Fatalf("args length: got %d, want 4; args=%v", len(args), args)
-	}
-	if args[0] != "/c" || args[1] != "start" || args[2] != "" || args[3] != path {
-		t.Errorf("args: got %v, want [/c start \"\" %s]", args, path)
+	if len(args) != 2 || args[0] != "url.dll,FileProtocolHandler" || args[1] != path {
+		t.Errorf("args: got %v", args)
 	}
 }
 

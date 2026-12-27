@@ -22,9 +22,6 @@ type Config struct {
 	// PreferredIndexer selects a specific search backend by ID (e.g. "baloo",
 	// "plocate"). Empty string means auto-detect by priority order.
 	PreferredIndexer string `json:"preferredIndexer,omitempty"`
-	// AllowedOrigins is a list of extension origins that may auto-pair without
-	// the user opening the pairing window (e.g. "chrome-extension://<id>").
-	AllowedOrigins []string `json:"allowedOrigins,omitempty"`
 }
 
 // WithDefaults returns a copy of c with operational defaults applied to any

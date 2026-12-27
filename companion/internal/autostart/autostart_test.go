@@ -35,7 +35,7 @@ func TestInstallLinux_WritesFile(t *testing.T) {
 	if !strings.Contains(content, "[Desktop Entry]") {
 		t.Error("missing [Desktop Entry] header")
 	}
-	if !strings.Contains(content, "Exec="+execPath) {
+	if !strings.Contains(content, `Exec="`+execPath+`" --background`) {
 		t.Errorf("missing Exec line with %q", execPath)
 	}
 	if !strings.Contains(content, "Type=Application") {
@@ -106,7 +106,7 @@ func TestInstallLinux_Idempotent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ReadFile: %v", err)
 	}
-	if !strings.Contains(string(data), "Exec="+second) {
+	if !strings.Contains(string(data), `Exec="`+second+`" --background`) {
 		t.Errorf("expected Exec=%q after second installLinux; got:\n%s", second, data)
 	}
 }
@@ -170,7 +170,7 @@ func TestBuildRegAddArgs(t *testing.T) {
 	if !containsStr(args, "REG_SZ") {
 		t.Errorf("args missing REG_SZ; got %v", args)
 	}
-	if !containsStr(args, execPath) {
+	if !containsStr(args, `"`+execPath+`" --background`) {
 		t.Errorf("args missing execPath %q; got %v", execPath, args)
 	}
 	if !containsStr(args, "/f") {
@@ -258,4 +258,21 @@ func containsStr(slice []string, s string) bool {
 		}
 	}
 	return false
+}
+
+func TestDesktopQuote_KeepsAwkwardPathsAsOneArgument(t *testing.T) {
+	got := desktopContent(`/home/John Smith/my "apps"/ftc`)
+	want := `Exec="/home/John Smith/my \"apps\"/ftc" --background`
+	if !strings.Contains(got, want) {
+		t.Errorf("desktop entry:\n%s\nwant a line containing %s", got, want)
+	}
+}
+
+func TestLaunchAgentPlist_BackgroundFlagAndEscaping(t *testing.T) {
+	got := buildLaunchAgentPlist("/Users/a&b/ftc")
+	for _, want := range []string{"<string>/Users/a&amp;b/ftc</string>", "<string>--background</string>"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("plist missing %s:\n%s", want, got)
+		}
+	}
 }

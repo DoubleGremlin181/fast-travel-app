@@ -3,6 +3,8 @@ package index
 import (
 	"regexp"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/protocol"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/query"
@@ -57,8 +59,8 @@ func Matches(r protocol.FileResult, n query.Node, mode query.Mode, caseSensitive
 	case "regex":
 		// Regex is unaffected by caseSensitive; the pattern controls its own flags.
 		field := resolveField(r, n.Field)
-		re, err := regexp.Compile(n.Value)
-		if err != nil {
+		re := compiled(n.Value)
+		if re == nil {
 			return false
 		}
 		return re.MatchString(field)
@@ -100,9 +102,34 @@ func globMatch(pattern, s string, caseSensitive bool) bool {
 		}
 	}
 	sb.WriteString("$")
-	re, err := regexp.Compile(sb.String())
-	if err != nil {
+	re := compiled(sb.String())
+	if re == nil {
 		return false
 	}
 	return re.MatchString(s)
+}
+
+// regexCache holds compiled patterns so a search compiles each one once, not
+// once per candidate. nil is cached for a pattern that does not compile.
+var regexCache sync.Map
+
+const regexCacheMax = 256
+
+var regexCacheSize atomic.Int64
+
+func compiled(pattern string) *regexp.Regexp {
+	if v, ok := regexCache.Load(pattern); ok {
+		re, _ := v.(*regexp.Regexp)
+		return re
+	}
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		re = nil
+	}
+	if regexCacheSize.Add(1) > regexCacheMax {
+		regexCache.Range(func(k, _ any) bool { regexCache.Delete(k); return true })
+		regexCacheSize.Store(1)
+	}
+	regexCache.Store(pattern, re)
+	return re
 }
