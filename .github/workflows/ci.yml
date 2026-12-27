@@ -168,4 +168,4 @@ jobs:
         with:
           api-level: 33
           arch: x86_64
-          script: cd android && ./gradlew connectedAndroidTest
+          script: cd android && ./gradlew connectedFullDebugAndroidTest

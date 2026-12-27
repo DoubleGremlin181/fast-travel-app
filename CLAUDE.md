@@ -60,8 +60,10 @@ cd extension && npm run build:firefox  # Firefox → extension/dist/
 
 ### Android
 ```bash
-cd android && ./gradlew assembleDebug   # Debug APK
-cd android && ./gradlew bundleRelease   # Release AAB (requires signing env vars)
+cd android && ./gradlew assembleFullDebug    # Debug APK, "full" flavor (all-files access available)
+cd android && ./gradlew assemblePlayDebug    # Debug APK, "play" flavor (what Google Play gets)
+cd android && ./gradlew bundlePlayRelease    # Release AAB for Google Play (requires signing env vars)
+cd android && ./gradlew assembleFullRelease  # Release APK for GitHub Releases (requires signing env vars)
 ```
 
 ### Companion (Go daemon)
@@ -89,7 +91,7 @@ cd android && ./gradlew test
 
 ### Android instrumented tests (needs device or emulator)
 ```bash
-cd android && ./gradlew connectedAndroidTest
+cd android && ./gradlew connectedFullDebugAndroidTest
 ```
 
 ### Companion unit tests
@@ -115,7 +117,7 @@ Releases are fully automated via GitHub Actions. After merging to `main`:
 2. Click **Run workflow**
 3. Select bump type: `patch`, `minor`, or `major`
 4. The workflow bumps versions, builds, signs, publishes to Firefox AMO and
-   Google Play, and attaches all artifacts (including `chrome-extension.zip`,
+   Google Play (the `play` Android flavor), and attaches all artifacts (including `chrome-extension.zip`,
    which is Chrome's only distribution channel — see issue #36) to a GitHub Release
 
 Do NOT manually edit version numbers in source files.
@@ -163,6 +165,6 @@ Single Purpose policy (issue #36), so the Chrome build is distributed via the
 - **Shared test fixtures:** `shared/test-fixtures/` contains JSON fixtures used by both the extension (Vitest) and Android (JUnit5) to ensure behavioral parity.
 - **Local file search reuses OS indexes:** the companion (desktop) and the Android app never build their own file index; they query the platform's (Windows Search/Everything, Spotlight, Baloo/Tracker/plocate, MediaStore) for a superset of candidates and apply shared matching and ranking on top. Parity between the Go and Kotlin pipelines is held by `shared/companion-protocol/fixtures/`.
 - **Companion trust model:** loopback + Host check, extension-only origins, a one-time code from a setup page that only the companion can open, per-browser tokens, and the extension verifying the companion before sending its token. See `docs/local-search/security.md` before changing any of it.
-- **Android all-files access:** local file search declares `MANAGE_EXTERNAL_STORAGE` so it can find documents and folders, which Google Play does not accept for this use. The Release workflow's "Publish to Google Play" step will therefore be rejected (or put the listing at risk) for builds carrying it — do not run a Play release with this permission in the manifest.
+- **Android flavors (`play` / `full`):** the two differ only in local file search's reach. `full` (the APK on GitHub Releases) declares `MANAGE_EXTERNAL_STORAGE` in `android/app/src/full/AndroidManifest.xml`, so search can cover documents, downloads and folders. `play` (the AAB the Release workflow uploads to Google Play) must never declare it — Play does not accept it for this use — and searches media only. Code asks `canRequestAllFiles()` (backed by `BuildConfig.ALL_FILES_ACCESS`) rather than assuming. Guards: `PlayManifestTest`, a merged-manifest check before the Play upload, and the publish plugin being disabled for `full`. Never add the permission to `src/main`.
 - **Companion must stay cgo-free:** every target is cross-compiled from Linux with `CGO_ENABLED=0`. That is why the tray icon exists on Windows and Linux only.
 - **Firefox manifest merging:** `manifest.firefox.json` is deep-merged over `manifest.json` at build time by `extension/scripts/build.mjs`, not maintained as a separate full manifest.

@@ -88,8 +88,9 @@ longest word; Spotlight applies the whole query.
 The Android app runs the same parser, matcher, filters and scoring in Kotlin
 (kept in step by the shared fixtures in `shared/companion-protocol/fixtures/`)
 over rows from MediaStore, as you type. There is no companion, no pairing and
-no network. With "All files access" it covers everything in shared storage;
-with media access only, photos, videos and audio. See
+no network. It finds photos, videos and audio; the build from GitHub Releases
+can also be given "All files access" to cover everything in shared storage
+(the Google Play build cannot ask for it). See
 [platforms](platforms.md#android).
 
 ## Where the code lives

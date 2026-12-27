@@ -138,7 +138,14 @@ class LocalSearchSettingsTest {
     fun `storageAccess - before Android 11 the storage permission covers every file`() {
         assertEquals(StorageAccess.ALL_FILES, storageAccess(sdkInt = 29, runtimeGranted = true, allFilesGranted = false))
         assertEquals(StorageAccess.NONE, storageAccess(sdkInt = 29, runtimeGranted = false, allFilesGranted = true))
-        assertFalse(hasAllFilesSetting(29))
-        assertTrue(hasAllFilesSetting(30))
+    }
+
+    @Test
+    fun `all files access can only be asked for by builds that declare it, on Android 11+`() {
+        assertTrue(hasAllFilesSetting(sdkInt = 34, declared = true))
+        // The Google Play build does not declare the permission.
+        assertFalse(hasAllFilesSetting(sdkInt = 34, declared = false))
+        // Before Android 11 there is no such setting in any build.
+        assertFalse(hasAllFilesSetting(sdkInt = 29, declared = true))
     }
 }

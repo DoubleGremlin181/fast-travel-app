@@ -152,7 +152,7 @@ import sh.kavi.fasttravel.ui.appearance.resolveFromPrefs
 import sh.kavi.fasttravel.localsearch.index.StorageAccess
 import sh.kavi.fasttravel.localsearch.index.allFilesAccessIntent
 import sh.kavi.fasttravel.localsearch.index.currentStorageAccess
-import sh.kavi.fasttravel.localsearch.index.hasAllFilesSetting
+import sh.kavi.fasttravel.localsearch.index.canRequestAllFiles
 import sh.kavi.fasttravel.localsearch.index.requiredPermissions
 import sh.kavi.fasttravel.localsearch.settings.canEnableLocalSearch
 import sh.kavi.fasttravel.localsearch.settings.configHasSTrigger
@@ -668,8 +668,12 @@ fun SuggestionsScreen(
         ActivityResultContracts.StartActivityForResult()
     ) { afterGrant() }
 
-    fun requestAllFiles() {
-        if (hasAllFilesSetting(Build.VERSION.SDK_INT)) {
+    // The widest access this build can have: "All files" where it can be
+    // asked for, otherwise the runtime permission (which is everything before
+    // Android 11, and media only after).
+    val allFilesOffered = canRequestAllFiles()
+    fun requestWidestAccess() {
+        if (allFilesOffered) {
             allFilesLauncher.launch(allFilesAccessIntent(context))
         } else {
             permissionLauncher.launch(requiredPermissions(Build.VERSION.SDK_INT).toTypedArray())
@@ -694,7 +698,7 @@ fun SuggestionsScreen(
         if (configHasS) return  // Collision — never allow enabling.
         if (wantOn) {
             if (!hasPermission) {
-                requestAllFiles()
+                requestWidestAccess()
             } else {
                 localSearchEnabled = true
                 themePrefs.localSearchEnabled = true
@@ -739,9 +743,15 @@ fun SuggestionsScreen(
                 ListItem(
                     headlineContent = {
                         Text(
-                            "Search files on this device with the 's' keyword. " +
-                                "With all files access it finds documents, downloads, media and folders; " +
-                                "with media access only, just photos, videos and audio. Nothing leaves the device.",
+                            if (allFilesOffered) {
+                                "Search files on this device with the 's' keyword. " +
+                                    "With all files access it finds documents, downloads, media and folders; " +
+                                    "with media access only, just photos, videos and audio. Nothing leaves the device."
+                            } else {
+                                "Search photos, videos and audio on this device with the 's' keyword. " +
+                                    "Nothing leaves the device. Documents and folders need the version of " +
+                                    "Fast Travel from GitHub, which can ask Android for access to all files."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -792,14 +802,20 @@ fun SuggestionsScreen(
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
                 )
                 if (!configHasS) {
-                    val (title, detail) = when (access) {
-                        StorageAccess.ALL_FILES ->
+                    val (title, detail) = when {
+                        access == StorageAccess.ALL_FILES ->
                             "All files access granted" to "Documents, downloads, media and folders are searched."
-                        StorageAccess.MEDIA_ONLY ->
+                        access == StorageAccess.MEDIA_ONLY && allFilesOffered ->
                             "Media only" to "Only photos, videos and audio are searched. Allow all files to find documents, downloads and folders too."
-                        StorageAccess.NONE ->
+                        access == StorageAccess.MEDIA_ONLY ->
+                            "Media access granted" to "Photos, videos and audio are searched."
+                        allFilesOffered ->
                             "Permission needed" to "Allow all files to search documents, downloads, media and folders — or media only for just photos, videos and audio."
+                        else ->
+                            "Permission needed" to "Access to photos, videos and audio is needed to search them."
                     }
+                    // What can still be asked for at this level, in this build.
+                    val canWiden = access == StorageAccess.NONE || (access == StorageAccess.MEDIA_ONLY && allFilesOffered)
                     ListItem(
                         headlineContent = {
                             Text(
@@ -815,14 +831,14 @@ fun SuggestionsScreen(
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
-                                if (access != StorageAccess.ALL_FILES) {
+                                if (canWiden) {
                                     Spacer(Modifier.height(8.dp))
                                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Button(
-                                            onClick = { requestAllFiles() },
+                                            onClick = { requestWidestAccess() },
                                             shape = RoundedCornerShape(8.dp),
-                                        ) { Text("Allow all files") }
-                                        if (access == StorageAccess.NONE && hasAllFilesSetting(Build.VERSION.SDK_INT)) {
+                                        ) { Text(if (allFilesOffered) "Allow all files" else "Allow access") }
+                                        if (access == StorageAccess.NONE && allFilesOffered) {
                                             OutlinedButton(
                                                 onClick = {
                                                     permissionLauncher.launch(
@@ -836,7 +852,7 @@ fun SuggestionsScreen(
                                 }
                             }
                         },
-                        leadingContent = if (access == StorageAccess.ALL_FILES) {
+                        leadingContent = if (!canWiden) {
                             {
                                 Icon(
                                     imageVector = Icons.Default.Check,

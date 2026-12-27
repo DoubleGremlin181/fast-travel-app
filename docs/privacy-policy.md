@@ -102,13 +102,14 @@ show you results and **never leave your device**:
 
 ## Android permissions
 
-- **All files access** (`MANAGE_EXTERNAL_STORAGE`) — optional, and only if you turn it
-  on yourself on Android's settings screen for local file search. It lets the app find
-  documents, downloads, media and folders in shared storage. File names are used only
-  to show you results and are never uploaded.
+- **All files access** (`MANAGE_EXTERNAL_STORAGE`) — **not in the Google Play version.**
+  Only the version downloaded from GitHub Releases can ask for it, and only if you turn
+  it on yourself on Android's settings screen for local file search. It lets the app
+  find documents, downloads, media and folders in shared storage. File names are used
+  only to show you results and are never uploaded.
 - **Photo, video and audio access** (`READ_MEDIA_*`, or `READ_EXTERNAL_STORAGE` on
-  Android 12 and earlier) — the narrower alternative for local file search, covering
-  only those media files. They are never uploaded.
+  Android 12 and earlier) — requested only when you enable local file search, so the app
+  can find those media files. They are never uploaded.
 - **Internet / network state** — fetch your config URL and search suggestions, as
   described above.
 - **Installed-app query** (`queries`) — on Android 11+ the app reads the list of

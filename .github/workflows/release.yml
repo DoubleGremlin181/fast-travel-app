@@ -102,9 +102,17 @@ jobs:
         if: github.event_name == 'workflow_dispatch'
         run: echo '${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON }}' > /tmp/play-credentials.json
 
-      - name: Build Android AAB + universal APK (signed)
+      # Two flavors (see android/app/build.gradle.kts):
+      #   play — the AAB uploaded to Google Play; no "All files access".
+      #   full — the APK attached to the GitHub Release; declares it.
+      # Both are copied to the file names earlier releases used, so download
+      # links keep working.
+      - name: Build Android AAB (play) + universal APK (full), signed
         if: github.event_name == 'workflow_dispatch'
-        run: ./gradlew bundleRelease assembleRelease
+        run: |
+          ./gradlew bundlePlayRelease assembleFullRelease
+          cp app/build/outputs/bundle/playRelease/app-play-release.aab ../app-release.aab
+          cp app/build/outputs/apk/full/release/app-full-release.apk ../app-release.apk
         working-directory: android
         env:
           SIGNING_STORE_FILE: /tmp/release.keystore
@@ -115,8 +123,8 @@ jobs:
       - name: Build Android debug APK
         if: github.event_name == 'pull_request'
         run: |
-          ./gradlew assembleDebug
-          cp app/build/outputs/apk/debug/app-debug.apk ../app-debug.apk
+          ./gradlew assembleFullDebug
+          cp app/build/outputs/apk/full/debug/app-full-debug.apk ../app-debug.apk
         working-directory: android
 
       # ── PR test-build artifacts ────────────────────────────────────────────
@@ -158,9 +166,22 @@ jobs:
       # the run later fails and rolls back (v2.1.9 was burned this way), while
       # a failed Play edit commits nothing. Put the step most likely to fail
       # first so a failure can't strand a half-published version.
+      # Google Play does not accept MANAGE_EXTERNAL_STORAGE for file search.
+      # Refuse to upload if it ever reaches the play flavor's merged manifest.
+      - name: Check the Play build does not request all-files access
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          manifest=$(find app/build/intermediates -path '*merged_manifest*' -path '*playRelease*' -name AndroidManifest.xml | head -n 1)
+          [ -n "$manifest" ] || { echo "::error::Could not find the play flavor's merged manifest."; exit 1; }
+          if grep -q MANAGE_EXTERNAL_STORAGE "$manifest"; then
+            echo "::error::The play flavor declares MANAGE_EXTERNAL_STORAGE. It must only be in src/full."
+            exit 1
+          fi
+        working-directory: android
+
       - name: Publish to Google Play
         if: github.event_name == 'workflow_dispatch'
-        run: ./gradlew publishBundle
+        run: ./gradlew publishPlayReleaseBundle
         working-directory: android
         env:
           SIGNING_STORE_FILE: /tmp/release.keystore
@@ -188,8 +209,8 @@ jobs:
           files: |
             chrome-extension.zip
             firefox-extension.zip
-            android/app/build/outputs/apk/release/app-release.apk
-            android/app/build/outputs/bundle/release/app-release.aab
+            app-release.apk
+            app-release.aab
 
       # ── Roll back the version bump if anything after it failed ─────────────
       # The bump commit + tag are pushed to `main` before publishing, so a failed
