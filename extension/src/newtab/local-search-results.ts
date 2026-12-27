@@ -20,7 +20,7 @@ import {
 } from "../core/companion-client.js";
 import { renderFileTypeIcon } from "./file-type-icon.js";
 import { showSnackbar } from "../ui/snackbar.js";
-import { mountToolbar } from "./local-search-toolbar.js";
+import { mountToolbar, activeFilterLabels } from "./local-search-toolbar.js";
 import type { ToolbarControls } from "./local-search-toolbar.js";
 
 // ── Pure functions (exported + unit-tested) ───────────────────────────────────
@@ -62,7 +62,9 @@ export function buildSearchRequest(
   return {
     query,
     queryMode: prefs.queryMode,
-    sort: prefs.sort,
+    // Relevance is always best-match-first: the toolbar locks the direction
+    // button for it, so a stored "asc" must not leak into the request.
+    sort: prefs.sort.field === "relevance" ? { field: "relevance", dir: "desc" } : prefs.sort,
     filters: prefs.filters as Filters,
     page,
     pageSize: 50,
@@ -122,6 +124,48 @@ export function resetResults(): FileResult[] {
   return [];
 }
 
+/**
+ * Plain-language footer text: how many results are shown out of how many.
+ * `degraded` means the companion's total is a lower bound (capped or
+ * best-effort index), shown as a trailing "+".
+ */
+export function footerText(loaded: number, total: number, degraded: boolean): string {
+  const n = Math.max(total, loaded);
+  const totalStr = `${n.toLocaleString()}${degraded ? "+" : ""}`;
+  const noun = n === 1 && !degraded ? "file" : "files";
+  if (loaded >= n && !degraded) {
+    return n === 1 ? "Showing 1 file" : `Showing all ${totalStr} ${noun}`;
+  }
+  return `Showing ${loaded.toLocaleString()} of ${totalStr} ${noun}`;
+}
+
+/** Footer tooltip: which indexer answered, plus the lower-bound caveat. */
+export function footerTitle(indexer: string, degraded: boolean): string {
+  const by = indexer ? `Searched with ${indexer}` : "";
+  const caveat = degraded
+    ? "The index may be incomplete or the result list was capped, so the count is a lower bound"
+    : "";
+  return [by, caveat].filter(Boolean).join(". ");
+}
+
+/** Size column text. Folders have no meaningful size, so show a dash. */
+export function sizeLabel(file: Pick<FileResult, "type" | "size">): string {
+  if (file.type === "folder") return "—";
+  return formatSize(file.size);
+}
+
+/** Message for an empty result set; names the active filters when there are any. */
+export function emptyResultsMessage(query: string, filterLabels: string[]): string {
+  const base = query ? `No files match "${query}"` : "No files found";
+  if (filterLabels.length === 0) return `${base}.`;
+  return `${base} with the current filters (${filterLabels.join(" · ")}).`;
+}
+
+/** True while the local-search results view is showing. */
+export function isLocalSearchOpen(): boolean {
+  return isOpen;
+}
+
 // ── DOM state (module-level; reset on closeLocalSearch) ───────────────────────
 
 let isOpen = false;
@@ -157,6 +201,13 @@ let lsStatus: HTMLElement | null = null;
 let lsList: HTMLElement | null = null;
 let lsLoadMore: HTMLElement | null = null;
 let lsFooter: HTMLElement | null = null;
+/** Visually-hidden polite live region that announces the result count. */
+let lsLive: HTMLElement | null = null;
+
+/** DOM id for the result row at `index` (target of aria-activedescendant). */
+function rowId(index: number): string {
+  return `ls-row-${index}`;
+}
 
 /** IDs of the normal newtab hero elements to hide while the results view is open. */
 const HERO_IDS = [
@@ -215,6 +266,11 @@ function ensureContainer(): void {
   lsInput.spellcheck = false;
   lsInput.setAttribute("aria-label", "Search local files");
   lsInput.placeholder = "Search files…";
+  // Combobox pattern: focus stays in the input, arrows move the active option.
+  lsInput.setAttribute("role", "combobox");
+  lsInput.setAttribute("aria-autocomplete", "list");
+  lsInput.setAttribute("aria-controls", "ls-list");
+  lsInput.setAttribute("aria-expanded", "false");
   inputWrapper.appendChild(lsInput);
   header.appendChild(inputWrapper);
 
@@ -263,6 +319,15 @@ function ensureContainer(): void {
   lsFooter.id = "ls-footer";
   lsFooter.className = "ls-footer hidden";
   lsContainer.appendChild(lsFooter);
+
+  // Always-rendered live region: a region that toggles display:none is not
+  // announced reliably, so the count is mirrored here for screen readers.
+  lsLive = document.createElement("div");
+  lsLive.id = "ls-live";
+  lsLive.className = "ls-sr-only";
+  lsLive.setAttribute("aria-live", "polite");
+  lsLive.setAttribute("aria-atomic", "true");
+  lsContainer.appendChild(lsLive);
 
   app.appendChild(lsContainer);
 
@@ -399,27 +464,37 @@ async function runSearch(query: string): Promise<void> {
   // Reset pagination state for a fresh search
   currentPage = 0;
   currentQuery = query;
+
+  // An empty / whitespace-only query is not an error: show the neutral prompt
+  // and never ask the companion (it rejects it with "query: empty input").
+  if (!query.trim()) {
+    currentTotal = 0;
+    showEmptyQueryState();
+    return;
+  }
+
   showLoading();
 
   const prefs = await getLocalSearchPrefs();
   if (gen !== searchGeneration || !isOpen) return;
 
-  if (!prefs.port || !prefs.token) {
-    showDisconnected();
-    return;
-  }
+  if (!showNotReady(prefs)) return;
 
   const req = buildSearchRequest(prefs, query, prefs.recentlyOpened ?? []);
 
   try {
-    const resp = await companionSearch(prefs.port, prefs.token, req);
+    const resp = await companionSearch(prefs.port!, prefs.token!, req);
     if (gen !== searchGeneration || !isOpen) return;
-    renderResults(resp.results, resp.total, resp.indexer, resp.degraded ?? false, query, false);
+    renderResults(
+      resp.results, resp.total, resp.indexer, resp.degraded ?? false, query, false,
+      activeFilterLabels(prefs),
+    );
   } catch (err) {
     if (gen !== searchGeneration || !isOpen) return;
     if (err instanceof CompanionError && err.code === "unauthorized") {
-      // Definitive 401 — clear the stale token so the settings screen re-prompts pairing
-      await setLocalSearchPrefs({ token: undefined });
+      // The stored token is kept: "unauthorized" also covers something else
+      // answering on the companion's port, which must not unpair the user. The
+      // settings screen decides pairing state by verifying the companion.
       showUnauthorized();
     } else if (err instanceof CompanionError && err.code === "network") {
       showDisconnected();
@@ -429,6 +504,37 @@ async function runSearch(query: string): Promise<void> {
   }
 }
 
+/**
+ * Guard for anything that needs the companion. Returns true when prefs hold
+ * both a token and a port. Otherwise renders the right explanation and
+ * returns false: a missing token means pairing was lost (e.g. cleared after a
+ * 401) and the user must re-pair; only a missing port is "cannot reach".
+ */
+function showNotReady(prefs: LocalSearchPrefs): boolean {
+  if (!prefs.token) {
+    showUnauthorized();
+    return false;
+  }
+  if (!prefs.port) {
+    showDisconnected();
+    return false;
+  }
+  return true;
+}
+
+/** Drop rows + everything derived from them (footer, load-more, ARIA state). */
+function clearList(): void {
+  // No rows on screen means nothing may be opened by Enter either.
+  currentResults = [];
+  activeIndex = -1;
+  lsList?.replaceChildren();
+  if (lsLoadMore) lsLoadMore.className = "ls-load-more hidden";
+  if (lsFooter) lsFooter.className = "ls-footer hidden";
+  if (lsLive) lsLive.textContent = "";
+  lsInput?.setAttribute("aria-expanded", "false");
+  lsInput?.removeAttribute("aria-activedescendant");
+}
+
 // ── State renderers ───────────────────────────────────────────────────────────
 
 function clearStatusAndList(): void {
@@ -436,16 +542,12 @@ function clearStatusAndList(): void {
     lsStatus.className = "ls-status hidden";
     lsStatus.replaceChildren();
   }
-  lsList?.replaceChildren();
-  if (lsLoadMore) lsLoadMore.className = "ls-load-more hidden";
-  if (lsFooter) lsFooter.className = "ls-footer hidden";
+  clearList();
 }
 
 function showLoading(): void {
   if (!lsStatus || !lsList || !lsFooter) return;
-  lsList.replaceChildren();
-  if (lsLoadMore) lsLoadMore.className = "ls-load-more hidden";
-  lsFooter.className = "ls-footer hidden";
+  clearList();
   lsStatus.className = "ls-status ls-status-loading";
   lsStatus.replaceChildren();
   const spinner = document.createElement("div");
@@ -459,16 +561,14 @@ function showLoading(): void {
 
 function showEmptyQueryState(): void {
   if (!lsStatus || !lsList || !lsFooter) return;
-  lsList.replaceChildren();
-  lsFooter.className = "ls-footer hidden";
+  clearList();
   lsStatus.className = "ls-status ls-status-empty";
   lsStatus.textContent = "Type a query to search your local files.";
 }
 
 function showDisconnected(): void {
   if (!lsStatus || !lsList || !lsFooter) return;
-  lsList.replaceChildren();
-  lsFooter.className = "ls-footer hidden";
+  clearList();
   lsStatus.className = "ls-status ls-status-disconnected";
   lsStatus.replaceChildren();
   const msg = document.createElement("p");
@@ -479,20 +579,18 @@ function showDisconnected(): void {
 
 function showUnauthorized(): void {
   if (!lsStatus || !lsList || !lsFooter) return;
-  lsList.replaceChildren();
-  lsFooter.className = "ls-footer hidden";
+  clearList();
   lsStatus.className = "ls-status ls-status-disconnected";
   lsStatus.replaceChildren();
   const msg = document.createElement("p");
-  msg.textContent = "Authorization lost — re-pairing is required.";
+  msg.textContent = "The companion needs to be paired again.";
   lsStatus.appendChild(msg);
   lsStatus.appendChild(makeSettingsLink("Re-pair in Local Search settings →"));
 }
 
 function showError(message: string, query: string): void {
   if (!lsStatus || !lsList || !lsFooter) return;
-  lsList.replaceChildren();
-  lsFooter.className = "ls-footer hidden";
+  clearList();
   lsStatus.className = "ls-status ls-status-error";
   lsStatus.replaceChildren();
   // Bug A: show a friendly heading plus the companion's exact error message
@@ -543,25 +641,38 @@ function renderResults(
   degraded: boolean,
   query: string,
   append: boolean,
+  filterLabels: string[] = [],
 ): void {
   if (!lsStatus || !lsList || !lsFooter) return;
 
   if (!append) {
-    // Fresh search: reset accumulated state
+    // Fresh search: reset accumulated state. Preselect the top hit so Enter
+    // opens it without an ArrowDown first.
     currentResults = results;
-    activeIndex = -1;
+    activeIndex = results.length > 0 ? 0 : -1;
     currentTotal = total;
     currentIndexer = indexer;
     currentDegraded = degraded;
 
     if (results.length === 0) {
+      clearList();
       lsStatus.className = "ls-status ls-status-empty";
-      lsStatus.textContent = query
-        ? `No files match "${query}".`
-        : "No files found.";
-      lsList.replaceChildren();
-      if (lsLoadMore) lsLoadMore.className = "ls-load-more hidden";
-      lsFooter.className = "ls-footer hidden";
+      lsStatus.replaceChildren();
+      const msg = document.createElement("p");
+      msg.textContent = emptyResultsMessage(query, filterLabels);
+      lsStatus.appendChild(msg);
+      if (filterLabels.length > 0) {
+        // Sticky filters are the usual reason for an unexpected empty list.
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "ls-retry-btn ls-empty-clear-btn";
+        clearBtn.textContent = "Clear filters";
+        clearBtn.addEventListener("click", () => {
+          void toolbarControls?.clearFilters();
+          lsInput?.focus();
+        });
+        lsStatus.appendChild(clearBtn);
+      }
       return;
     }
 
@@ -572,6 +683,7 @@ function renderResults(
     results.forEach((file, i) => {
       lsList!.appendChild(buildResultRow(file, i));
     });
+    updateActiveRow();
   } else {
     // Load-more: append to existing state
     const startIndex = currentResults.length;
@@ -584,7 +696,7 @@ function renderResults(
       lsList!.appendChild(buildResultRow(file, startIndex + i));
     });
 
-    // Restore active highlight if it was set before load-more
+    // activeIndex is untouched, so the selection stays on the same row.
     updateActiveRow();
   }
 
@@ -600,24 +712,24 @@ function renderResults(
     }
   }
 
-  // Footer: total count + indexer name + optional degraded badge
-  updateFooter(currentTotal, currentIndexer, currentDegraded);
+  lsInput?.setAttribute("aria-expanded", "true");
+
+  // Footer: "Showing X of Y files"; indexer name lives in the tooltip.
+  updateFooter(currentResults.length, currentTotal, currentIndexer, currentDegraded);
 }
 
-function updateFooter(total: number, indexer: string, degraded: boolean): void {
+function updateFooter(loaded: number, total: number, indexer: string, degraded: boolean): void {
   if (!lsFooter) return;
   lsFooter.className = "ls-footer";
   lsFooter.replaceChildren();
+  const text = footerText(loaded, total, degraded);
+  lsFooter.title = footerTitle(indexer, degraded);
   const countEl = document.createElement("span");
   countEl.className = "ls-footer-count";
-  if (degraded) {
-    // Bug C: show lower-bound count when results are capped
-    countEl.textContent = `${total.toLocaleString()}+ results · ${indexer} · best-effort`;
-    countEl.title = "Index may be incomplete — count is a lower bound";
-  } else {
-    countEl.textContent = `${total.toLocaleString()} result${total !== 1 ? "s" : ""} · ${indexer}`;
-  }
+  countEl.textContent = text;
   lsFooter.appendChild(countEl);
+  // Announce the count (polite) — sighted users read it in the footer.
+  if (lsLive) lsLive.textContent = text;
 }
 
 /**
@@ -669,15 +781,12 @@ async function loadMoreResults(): Promise<void> {
   const prefs = await getLocalSearchPrefs();
   if (gen !== searchGeneration || !isOpen) return;
 
-  if (!prefs.port || !prefs.token) {
-    showDisconnected();
-    return;
-  }
+  if (!showNotReady(prefs)) return;
 
   const req = buildSearchRequest(prefs, currentQuery, prefs.recentlyOpened ?? [], page);
 
   try {
-    const resp = await companionSearch(prefs.port, prefs.token, req);
+    const resp = await companionSearch(prefs.port!, prefs.token!, req);
     if (gen !== searchGeneration || !isOpen) return;
     currentPage = page;
     renderResults(resp.results, resp.total, resp.indexer, resp.degraded ?? false, currentQuery, true);
@@ -692,7 +801,6 @@ async function loadMoreResults(): Promise<void> {
       }
     }
     if (err instanceof CompanionError && err.code === "unauthorized") {
-      await setLocalSearchPrefs({ token: undefined });
       showUnauthorized();
     } else if (err instanceof CompanionError && err.code === "network") {
       showDisconnected();
@@ -709,7 +817,11 @@ function buildResultRow(file: FileResult, index: number): HTMLElement {
   row.className = "ls-result-row";
   row.setAttribute("role", "option");
   row.setAttribute("aria-selected", "false");
+  row.id = rowId(index);
   row.dataset.index = String(index);
+  // Full path as tooltip: recovers truncated text, and the only place the
+  // location shows in grid view.
+  row.title = file.path;
 
   // Per-type icon: tinted SVG, used in both list and grid views.
   // Size is controlled by CSS (.ls-result-icon width/height) — the SVG
@@ -726,11 +838,28 @@ function buildResultRow(file: FileResult, index: number): HTMLElement {
   const primary = document.createElement("span");
   primary.className = "ls-result-primary";
   primary.textContent = file.name;
+  primary.title = file.name;
   textBlock.appendChild(primary);
 
   const secondary = document.createElement("span");
   secondary.className = "ls-result-secondary";
-  secondary.textContent = file.dir;
+  // .ls-result-path truncates on the left (direction: rtl) so the tail of the
+  // path stays visible; the <bdi dir="ltr"> keeps the path itself rendering
+  // left-to-right, so the leading "/" is not moved to the end.
+  const pathEl = document.createElement("span");
+  pathEl.className = "ls-result-path";
+  const bdi = document.createElement("bdi");
+  bdi.setAttribute("dir", "ltr");
+  bdi.textContent = file.dir;
+  pathEl.appendChild(bdi);
+  secondary.appendChild(pathEl);
+  if (file.matchedContent) {
+    // Say why a file whose name doesn't match is in the list.
+    const tag = document.createElement("span");
+    tag.className = "ls-result-tag";
+    tag.textContent = "in contents";
+    secondary.appendChild(tag);
+  }
   textBlock.appendChild(secondary);
 
   row.appendChild(textBlock);
@@ -740,9 +869,12 @@ function buildResultRow(file: FileResult, index: number): HTMLElement {
   meta.className = "ls-result-meta";
   const dateEl = document.createElement("span");
   dateEl.textContent = formatDate(file.modifiedAt);
+  if (file.modifiedAt !== 0) {
+    dateEl.title = `Modified ${new Date(file.modifiedAt).toLocaleString()}`;
+  }
   meta.appendChild(dateEl);
   const sizeEl = document.createElement("span");
-  sizeEl.textContent = formatSize(file.size);
+  sizeEl.textContent = sizeLabel(file);
   meta.appendChild(sizeEl);
   row.appendChild(meta);
 
@@ -750,6 +882,10 @@ function buildResultRow(file: FileResult, index: number): HTMLElement {
   const revealBtn = document.createElement("button");
   revealBtn.type = "button";
   revealBtn.className = "ls-reveal-btn";
+  // Not a tab stop: it is invisible until hover/active and sits inside an
+  // option. Keyboard users reveal with Shift+Enter on the active row.
+  revealBtn.tabIndex = -1;
+  revealBtn.setAttribute("tabindex", "-1");
   revealBtn.title = "Reveal in file manager (Shift+Enter)";
   revealBtn.setAttribute("aria-label", `Reveal ${file.name} in file manager`);
   // Folder / reveal icon
@@ -764,8 +900,11 @@ function buildResultRow(file: FileResult, index: number): HTMLElement {
   });
   row.appendChild(revealBtn);
 
-  // Mouse: hover selects, click opens
-  row.addEventListener("mouseenter", () => {
+  // Mouse: real pointer movement selects, click opens. Deliberately NOT
+  // mouseenter — that also fires when the list scrolls under a parked pointer
+  // and would steal the keyboard selection.
+  row.addEventListener("mousemove", () => {
+    if (activeIndex === index) return;
     activeIndex = index;
     updateActiveRow();
   });
@@ -781,6 +920,12 @@ function updateActiveRow(): void {
     row.classList.toggle("active", active);
     row.setAttribute("aria-selected", String(active));
   });
+  if (!lsInput) return;
+  if (activeIndex >= 0 && activeIndex < currentResults.length) {
+    lsInput.setAttribute("aria-activedescendant", rowId(activeIndex));
+  } else {
+    lsInput.removeAttribute("aria-activedescendant");
+  }
 }
 
 function scrollActiveRowIntoView(): void {
@@ -795,9 +940,9 @@ async function doOpen(index: number): Promise<void> {
   const file = currentResults[index];
   if (!file) return;
   const prefs = await getLocalSearchPrefs();
-  if (!prefs.port || !prefs.token) { showDisconnected(); return; }
+  if (!showNotReady(prefs)) return;
   try {
-    await companionOpenFile(prefs.port, prefs.token, file.path);
+    await companionOpenFile(prefs.port!, prefs.token!, file.path);
     await recordRecentlyOpened(file.id);
   } catch (err) {
     await handleFileActionError(err);
@@ -808,9 +953,9 @@ async function doReveal(index: number): Promise<void> {
   const file = currentResults[index];
   if (!file) return;
   const prefs = await getLocalSearchPrefs();
-  if (!prefs.port || !prefs.token) { showDisconnected(); return; }
+  if (!showNotReady(prefs)) return;
   try {
-    await companionOpenFile(prefs.port, prefs.token, file.path, true);
+    await companionOpenFile(prefs.port!, prefs.token!, file.path, true);
     await recordRecentlyOpened(file.id);
   } catch (err) {
     await handleFileActionError(err);
@@ -819,7 +964,6 @@ async function doReveal(index: number): Promise<void> {
 
 async function handleFileActionError(err: unknown): Promise<void> {
   if (err instanceof CompanionError && err.code === "unauthorized") {
-    await setLocalSearchPrefs({ token: undefined });
     showUnauthorized();
   } else {
     showSnackbar({
@@ -838,7 +982,7 @@ async function recordRecentlyOpened(id: string): Promise<void> {
 
 // ── Formatting helpers ────────────────────────────────────────────────────────
 
-function formatSize(bytes: number): string {
+export function formatSize(bytes: number): string {
   if (bytes < 1_024) return `${bytes} B`;
   if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(1)} KB`;
   if (bytes < 1_073_741_824) return `${(bytes / 1_048_576).toFixed(1)} MB`;

@@ -10,7 +10,7 @@
  * functions that take data and return a value.
  */
 
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   shouldInterceptLocalSearch,
   buildSearchRequest,
@@ -21,6 +21,10 @@ import {
   nextPage,
   appendResults,
   resetResults,
+  footerText,
+  footerTitle,
+  sizeLabel,
+  emptyResultsMessage,
 } from "../../src/newtab/local-search-results.js";
 import type { FileResult } from "../../src/core/companion-types.js";
 import type { LocalSearchPrefs } from "../../src/core/local-search-store.js";
@@ -595,5 +599,432 @@ describe("formatDate", () => {
       result.includes(String(currentYear)) ||
       result.includes(String(currentYear - 1));
     expect(containsYear).toBe(true);
+  });
+});
+
+// ── footerText / footerTitle ─────────────────────────────────────────────────
+
+describe("footerText", () => {
+  it("says how many of the total are shown", () => {
+    expect(footerText(50, 800, false)).toBe("Showing 50 of 800 files");
+  });
+
+  it("adds '+' when the total is a lower bound (degraded / capped)", () => {
+    expect(footerText(50, 800, true)).toBe("Showing 50 of 800+ files");
+  });
+
+  it("keeps the '+' when everything loaded so far is shown", () => {
+    expect(footerText(50, 50, true)).toBe("Showing 50 of 50+ files");
+  });
+
+  it("collapses to 'all N' when every result is loaded", () => {
+    expect(footerText(3, 3, false)).toBe("Showing all 3 files");
+  });
+
+  it("uses the singular for exactly one file", () => {
+    expect(footerText(1, 1, false)).toBe("Showing 1 file");
+  });
+
+  it("contains no indexer name or jargon", () => {
+    expect(footerText(50, 800, true)).not.toMatch(/best-effort|·/);
+  });
+});
+
+describe("footerTitle", () => {
+  it("names the indexer", () => {
+    expect(footerTitle("Baloo", false)).toBe("Searched with Baloo");
+  });
+
+  it("explains the lower bound when degraded", () => {
+    expect(footerTitle("plocate", true)).toMatch(/^Searched with plocate\. .*lower bound/);
+  });
+});
+
+// ── sizeLabel ────────────────────────────────────────────────────────────────
+
+describe("sizeLabel", () => {
+  it("shows a dash for folders instead of '0 B'", () => {
+    expect(sizeLabel({ type: "folder", size: 0 })).toBe("—");
+    expect(sizeLabel({ type: "folder", size: 4096 })).toBe("—");
+  });
+
+  it("formats file sizes", () => {
+    expect(sizeLabel({ type: "document", size: 0 })).toBe("0 B");
+    expect(sizeLabel({ type: "document", size: 2048 })).toBe("2.0 KB");
+  });
+});
+
+// ── emptyResultsMessage ──────────────────────────────────────────────────────
+
+describe("emptyResultsMessage", () => {
+  it("is the plain message when no filter is active", () => {
+    expect(emptyResultsMessage("report", [])).toBe('No files match "report".');
+  });
+
+  it("names the active filters", () => {
+    expect(emptyResultsMessage("report", ["Type: Image", "Match case"])).toBe(
+      'No files match "report" with the current filters (Type: Image · Match case).',
+    );
+  });
+});
+
+// ── buildSearchRequest — relevance direction ─────────────────────────────────
+
+describe("buildSearchRequest — relevance direction", () => {
+  it("never sends ascending relevance (direction button is locked for it)", () => {
+    const prefs: LocalSearchPrefs = { ...PREFS_ENABLED, sort: { field: "relevance", dir: "asc" } };
+    expect(buildSearchRequest(prefs, "q").sort).toEqual({ field: "relevance", dir: "desc" });
+  });
+});
+
+// ── DOM behaviour (minimal fake DOM — the suite runs in the node environment) ─
+
+/**
+ * Just enough of the DOM for local-search-results.ts + local-search-toolbar.ts:
+ * element tree, attributes, classList, listeners and simple selectors
+ * (#id, .class, tag). Not a general-purpose DOM.
+ */
+class FakeNode {
+  parent: FakeEl | null = null;
+  constructor(public text = "") {}
+}
+
+class FakeEl extends FakeNode {
+  children: FakeNode[] = [];
+  attrs: Record<string, string> = {};
+  dataset: Record<string, string> = {};
+  style: Record<string, string> = {};
+  listeners: Record<string, Array<(e: unknown) => void>> = {};
+  value = "";
+  checked = false;
+  disabled = false;
+  tabIndex = 0;
+  constructor(public tagName: string, private doc: FakeDoc) {
+    super();
+  }
+  get id(): string { return this.attrs.id ?? ""; }
+  set id(v: string) { this.attrs.id = v; }
+  get className(): string { return this.attrs.class ?? ""; }
+  set className(v: string) { this.attrs.class = v; }
+  get title(): string { return this.attrs.title ?? ""; }
+  set title(v: string) { this.attrs.title = v; }
+  get classList() {
+    const get = () => this.className.split(/\s+/).filter(Boolean);
+    const set = (l: string[]) => { this.className = l.join(" "); };
+    return {
+      contains: (c: string) => get().includes(c),
+      add: (c: string) => { if (!get().includes(c)) set([...get(), c]); },
+      remove: (c: string) => set(get().filter((x) => x !== c)),
+      toggle: (c: string, force?: boolean) => {
+        const on = force ?? !get().includes(c);
+        set(on ? [...get().filter((x) => x !== c), c] : get().filter((x) => x !== c));
+        return on;
+      },
+    };
+  }
+  setAttribute(k: string, v: string): void { this.attrs[k] = String(v); }
+  getAttribute(k: string): string | null { return this.attrs[k] ?? null; }
+  removeAttribute(k: string): void { delete this.attrs[k]; }
+  hasAttribute(k: string): boolean { return k in this.attrs; }
+  appendChild<T extends FakeNode>(n: T): T {
+    n.parent = this;
+    this.children.push(n);
+    return n;
+  }
+  replaceChildren(...nodes: FakeNode[]): void {
+    this.children = [];
+    for (const n of nodes) this.appendChild(n);
+  }
+  get textContent(): string {
+    return this.children
+      .map((c) => (c instanceof FakeEl ? c.textContent : c.text))
+      .join("");
+  }
+  set textContent(v: string) { this.children = v ? [new FakeNode(v)] : []; }
+  set innerHTML(_v: string) { /* icons only — ignored */ }
+  addEventListener(type: string, fn: (e: unknown) => void): void {
+    (this.listeners[type] ??= []).push(fn);
+  }
+  fire(type: string, extra: Record<string, unknown> = {}): void {
+    const e = { type, target: this, preventDefault() {}, stopPropagation() {}, ...extra };
+    for (const fn of this.listeners[type] ?? []) fn(e);
+  }
+  click(): void { this.fire("click"); }
+  focus(): void { this.doc.activeElement = this; }
+  select(): void {}
+  scrollIntoView(): void {}
+  all(): FakeEl[] {
+    const out: FakeEl[] = [];
+    for (const c of this.children) {
+      if (c instanceof FakeEl) out.push(c, ...c.all());
+    }
+    return out;
+  }
+  matches(sel: string): boolean {
+    if (sel.startsWith("#")) return this.id === sel.slice(1);
+    if (sel.startsWith(".")) return this.classList.contains(sel.slice(1));
+    return this.tagName === sel;
+  }
+  querySelectorAll(sel: string): FakeEl[] { return this.all().filter((e) => e.matches(sel)); }
+  querySelector(sel: string): FakeEl | null { return this.querySelectorAll(sel)[0] ?? null; }
+}
+
+class FakeDoc {
+  body = new FakeEl("body", this);
+  activeElement: FakeEl | null = null;
+  createElement(tag: string): FakeEl { return new FakeEl(tag, this); }
+  createTextNode(text: string): FakeNode { return new FakeNode(text); }
+  getElementById(id: string): FakeEl | null { return this.body.querySelector(`#${id}`); }
+  addEventListener(): void {}
+}
+
+const searchMock = vi.fn();
+const openFileMock = vi.fn();
+
+vi.mock("../../src/core/companion-client.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../src/core/companion-client.js")>();
+  return {
+    ...actual,
+    discover: async () => null,
+    search: (...args: unknown[]) => searchMock(...args),
+    openFile: (...args: unknown[]) => openFileMock(...args),
+  };
+});
+
+const STORE_KEY = "fast-travel-local-search-prefs";
+
+function resp(results: FileResult[], extra: Record<string, unknown> = {}) {
+  return { results, total: results.length, page: 0, tookMs: 1, indexer: "Baloo", ...extra };
+}
+
+/** Let pending promise chains (storage reads, mocked fetches) settle. */
+async function flush(): Promise<void> {
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  for (let i = 0; i < 20; i++) await Promise.resolve();
+}
+
+describe("results view (fake DOM)", () => {
+  let doc: FakeDoc;
+  let storage: ReturnType<typeof installMockStorage>;
+  let mod: typeof import("../../src/newtab/local-search-results.js");
+
+  const $ = (sel: string): FakeEl => {
+    const el = doc.body.querySelector(sel);
+    if (!el) throw new Error(`no element for ${sel}`);
+    return el;
+  };
+  const storedPrefs = () => storage._backing[STORE_KEY] as LocalSearchPrefs;
+  const pressKey = (key: string, extra: Record<string, unknown> = {}) =>
+    $("#ls-input").fire("keydown", { key, ...extra });
+
+  async function open(query: string, prefs: Partial<LocalSearchPrefs> = {}): Promise<void> {
+    storage = installMockStorage({
+      [STORE_KEY]: { ...PREFS_ENABLED, caseSensitive: false, exactPhrase: false, ...prefs },
+    });
+    await mod.openLocalSearch(query);
+    await flush();
+  }
+
+  beforeEach(async () => {
+    vi.resetModules();
+    searchMock.mockReset();
+    openFileMock.mockReset();
+    openFileMock.mockResolvedValue({ ok: true });
+    doc = new FakeDoc();
+    const app = doc.createElement("div");
+    app.id = "app";
+    doc.body.appendChild(app);
+    vi.stubGlobal("document", doc);
+    mod = await import("../../src/newtab/local-search-results.js");
+  });
+
+  afterEach(async () => {
+    // Let searches started by the last click settle while `document` still exists.
+    await flush();
+    mod.closeLocalSearch();
+    await flush();
+    vi.unstubAllGlobals();
+  });
+
+  it("an empty query shows the neutral prompt and never calls the companion", async () => {
+    await open("");
+    expect(searchMock).not.toHaveBeenCalled();
+    expect($("#ls-status").className).toBe("ls-status ls-status-empty");
+  });
+
+  it("clearing the query after a search shows the neutral state, not an error", async () => {
+    searchMock.mockResolvedValue(resp([makeFile("a")]));
+    await open("a");
+    expect(searchMock).toHaveBeenCalledTimes(1);
+
+    const input = $("#ls-input");
+    input.value = "   ";
+    input.fire("input");
+    await new Promise((r) => setTimeout(r, 300)); // past the 240 ms input debounce
+    await flush();
+
+    expect(searchMock).toHaveBeenCalledTimes(1);
+    expect($("#ls-status").className).toBe("ls-status ls-status-empty");
+    expect($("#ls-list").children.length).toBe(0);
+    expect($("#ls-footer").className).toContain("hidden");
+  });
+
+  it("preselects the first row so Enter opens the top hit", async () => {
+    searchMock.mockResolvedValue(resp([makeFile("a"), makeFile("b")]));
+    await open("x");
+
+    const rows = $("#ls-list").querySelectorAll(".ls-result-row");
+    expect(rows.map((r) => r.classList.contains("active"))).toEqual([true, false]);
+    expect(rows[0].getAttribute("aria-selected")).toBe("true");
+    expect($("#ls-input").getAttribute("aria-activedescendant")).toBe(rows[0].id);
+    expect($("#ls-input").getAttribute("aria-expanded")).toBe("true");
+
+    pressKey("Enter");
+    await flush();
+    expect(openFileMock).toHaveBeenCalledWith(7333, "tok-abc", "/files/a.txt");
+  });
+
+  it("keeps the selection when 'Load more' appends rows", async () => {
+    searchMock.mockResolvedValueOnce(resp([makeFile("a"), makeFile("b")], { total: 3 }));
+    await open("x");
+    pressKey("ArrowDown");
+    expect($("#ls-footer").textContent).toBe("Showing 2 of 3 files");
+
+    searchMock.mockResolvedValueOnce(resp([makeFile("c")], { total: 3, page: 1 }));
+    $(".ls-load-more-btn").click();
+    await flush();
+
+    const rows = $("#ls-list").querySelectorAll(".ls-result-row");
+    expect(rows.map((r) => r.classList.contains("active"))).toEqual([false, true, false]);
+    expect($("#ls-footer").textContent).toBe("Showing all 3 files");
+  });
+
+  it("selects on mousemove, not mouseenter", async () => {
+    searchMock.mockResolvedValue(resp([makeFile("a"), makeFile("b")]));
+    await open("x");
+    const rows = $("#ls-list").querySelectorAll(".ls-result-row");
+
+    rows[1].fire("mouseenter"); // list scrolled under a parked pointer
+    expect(rows[0].classList.contains("active")).toBe(true);
+
+    rows[1].fire("mousemove");
+    expect(rows.map((r) => r.classList.contains("active"))).toEqual([false, true]);
+  });
+
+  it("footer uses plain wording and keeps the indexer in the tooltip", async () => {
+    searchMock.mockResolvedValue(resp([makeFile("a")], { total: 800, degraded: true }));
+    await open("x");
+    expect($("#ls-footer").textContent).toBe("Showing 1 of 800+ files");
+    expect($("#ls-footer").title).toContain("Baloo");
+    expect($("#ls-live").getAttribute("aria-live")).toBe("polite");
+    expect($("#ls-live").textContent).toBe("Showing 1 of 800+ files");
+  });
+
+  it("renders the path left-to-right in a <bdi>, with titles, a folder dash and the contents tag", async () => {
+    const folder: FileResult = { ...makeFile("src"), name: "src", path: "/home/u/src", dir: "/home/u", type: "folder", size: 0 };
+    const hit: FileResult = { ...makeFile("notes"), matchedContent: true };
+    searchMock.mockResolvedValue(resp([folder, hit]));
+    await open("x");
+
+    const rows = $("#ls-list").querySelectorAll(".ls-result-row");
+    const bdi = rows[0].querySelector("bdi")!;
+    expect(bdi.textContent).toBe("/home/u");
+    expect(bdi.getAttribute("dir")).toBe("ltr");
+    expect(rows[0].title).toBe("/home/u/src");
+    expect(rows[0].querySelector(".ls-result-primary")!.title).toBe("src");
+    expect(rows[0].querySelector(".ls-result-meta")!.textContent).toContain("—");
+    expect(rows[0].querySelector(".ls-result-meta")!.textContent).not.toContain("0 B");
+    expect(rows[0].querySelector(".ls-result-tag")).toBeNull();
+    expect(rows[1].querySelector(".ls-result-tag")!.textContent).toBe("in contents");
+    expect(rows[1].querySelector(".ls-reveal-btn")!.getAttribute("tabindex")).toBe("-1");
+  });
+
+  it("an empty result set with active filters says so and offers Clear filters", async () => {
+    searchMock.mockResolvedValue(resp([]));
+    await open("report", { filters: { types: ["image"] }, caseSensitive: true });
+
+    expect($("#ls-status").textContent).toContain("with the current filters (Type: Image · Match case)");
+    const btn = $(".ls-empty-clear-btn");
+    expect(btn.textContent).toBe("Clear filters");
+
+    btn.click();
+    await flush();
+    expect(storedPrefs().caseSensitive).toBe(false);
+    expect(storedPrefs().filters.types).toBeUndefined();
+    // Re-searched without the filters; no more "Clear filters" action.
+    expect(searchMock).toHaveBeenCalledTimes(2);
+    expect(doc.body.querySelector(".ls-empty-clear-btn")).toBeNull();
+    expect($("#ls-status").textContent).toBe('No files match "report".');
+  });
+
+  it("the toolbar Clear filters button resets every filter and toggle", async () => {
+    searchMock.mockResolvedValue(resp([makeFile("a")]));
+    await open("a", {
+      queryMode: "wildcard",
+      exactPhrase: true,
+      caseSensitive: true,
+      filters: {
+        types: ["image", "code"],
+        titleOnly: true,
+        content: true,
+        pathPrefix: "/home",
+        modifiedRange: { from: Date.now() - 86_400_000 },
+      },
+    });
+    expect($("#ls-exact-phrase").checked).toBe(true);
+    expect($("#ls-match-case").checked).toBe(true);
+
+    const clear = $(".ls-clear-btn");
+    expect(clear.textContent).toBe("Clear filters");
+    clear.click();
+    await flush();
+
+    const p = storedPrefs();
+    expect(p.exactPhrase).toBe(false);
+    expect(p.caseSensitive).toBe(false);
+    expect(Object.values(p.filters).filter((v) => v !== undefined)).toEqual([]);
+    expect(p.queryMode).toBe("wildcard"); // not a filter — kept
+
+    expect($("#ls-exact-phrase").checked).toBe(false);
+    expect($("#ls-match-case").checked).toBe(false);
+    expect($("#ls-title-only").checked).toBe(false);
+    expect($("#ls-content-search").checked).toBe(false);
+    expect($(".ls-path-input").value).toBe("");
+    expect($(".ls-date-sel").value).toBe("any");
+    expect(doc.body.querySelectorAll(".ls-type-chip").some((c) => c.classList.contains("active"))).toBe(false);
+  });
+
+  it("clicking a query-mode button moves the active state and aria-pressed", async () => {
+    searchMock.mockResolvedValue(resp([makeFile("a")]));
+    await open("a");
+    const [simple, wildcard, regex] = doc.body.querySelectorAll(".ls-mode-btn");
+    expect(simple.getAttribute("aria-pressed")).toBe("true");
+
+    wildcard.click();
+    expect([simple, wildcard, regex].map((b) => b.classList.contains("active"))).toEqual([false, true, false]);
+    expect([simple, wildcard, regex].map((b) => b.getAttribute("aria-pressed"))).toEqual(["false", "true", "false"]);
+  });
+
+  it("locks the sort-direction button on Relevance and labels the direction", async () => {
+    searchMock.mockResolvedValue(resp([makeFile("a")]));
+    await open("a");
+    const dir = $(".ls-sort-dir");
+    expect(dir.disabled).toBe(true);
+
+    const field = $(".ls-sort-field");
+    field.value = "modified";
+    field.fire("change");
+    expect(dir.disabled).toBe(false);
+    expect(dir.getAttribute("aria-label")).toContain("descending");
+    dir.click();
+    expect(dir.getAttribute("aria-label")).toContain("ascending (oldest first)");
+  });
+
+  it("a cleared token (after a 401) asks to re-pair instead of 'Cannot reach'", async () => {
+    await open("x", { token: undefined });
+    expect(searchMock).not.toHaveBeenCalled();
+    expect($("#ls-status").textContent).toContain("paired again");
+    expect($("#ls-status").textContent).not.toContain("Cannot reach");
   });
 });

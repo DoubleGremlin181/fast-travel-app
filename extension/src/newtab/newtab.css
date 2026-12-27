@@ -890,9 +890,14 @@ body:hover #settings-link {
   flex-shrink: 0;
 }
 
-.ls-sort-dir:hover {
+.ls-sort-dir:hover:not(:disabled) {
   background: var(--surface-hover);
   color: var(--text);
+}
+
+.ls-sort-dir:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .ls-sort-dir svg {
@@ -1207,9 +1212,17 @@ body:hover #settings-link {
   transition: background var(--duration-short) var(--ease);
 }
 
-.ls-result-row:hover,
+/* Single highlight: only the active row (keyboard selection, or the row the
+ * pointer last MOVED over) is styled. There is deliberately no :hover rule —
+ * a parked pointer must not look like a second selection. The inset accent
+ * bar is a non-colour cue so the row reads as selected in light and dark. */
 .ls-result-row.active {
   background: var(--surface-hover);
+  box-shadow: inset 3px 0 0 var(--primary), inset 0 0 0 1px var(--border-strong);
+}
+
+.ls-result-row.active .ls-result-primary {
+  font-weight: 600;
 }
 
 .ls-result-icon {
@@ -1261,14 +1274,38 @@ body:hover #settings-link {
 }
 
 .ls-result-secondary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   font-size: 12px;
   color: var(--text-secondary);
+}
+
+.ls-result-path {
+  flex: 0 1 auto;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  /* Ellipsis on the left (tail-visible) so the filename is always readable */
+  /* Ellipsis on the left (tail-visible) so the end of the path stays readable.
+   * The text itself sits in a <bdi dir="ltr">, so the path still renders
+   * left-to-right with its leading "/" in place. */
   direction: rtl;
   text-align: left;
+}
+
+/* "in contents" — why a file whose name doesn't match is listed. */
+.ls-result-tag {
+  flex-shrink: 0;
+  padding: 0 6px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
 .ls-result-meta {
@@ -1303,7 +1340,8 @@ body:hover #settings-link {
 }
 
 .ls-result-row:hover .ls-reveal-btn,
-.ls-result-row.active .ls-reveal-btn {
+.ls-result-row.active .ls-reveal-btn,
+.ls-reveal-btn:focus-visible {
   opacity: 1;
 }
 
@@ -1327,6 +1365,19 @@ body:hover #settings-link {
 
 .ls-footer.hidden {
   display: none;
+}
+
+/* Screen-reader-only live region announcing the result count. */
+.ls-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
 .ls-footer-count {
@@ -1356,6 +1407,13 @@ body:hover #settings-link {
   border: 1px solid var(--border);
   position: relative; /* anchor for absolute-positioned reveal btn */
   overflow: hidden;
+}
+
+/* Grid cards set their own background, so the active cue needs this specificity. */
+#ls-list[data-view="grid"] .ls-result-row.active {
+  background: var(--surface-hover);
+  border-color: var(--primary);
+  box-shadow: inset 0 0 0 2px var(--primary);
 }
 
 /* Larger icon in grid cards. The SVG inside scales via .ls-type-icon-svg (60%). */

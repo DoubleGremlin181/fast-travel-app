@@ -14,6 +14,9 @@ import {
   datePresetToRange,
   toggleType,
   SORT_FIELDS,
+  activeFilterLabels,
+  sortDirLabel,
+  CLEARED_FILTERS_PATCH,
 } from "../../src/newtab/local-search-toolbar.js";
 
 // ── datePresetToRange ─────────────────────────────────────────────────────────
@@ -145,5 +148,71 @@ describe("toggleType", () => {
       current = toggleType(current, t);
     }
     expect(current).toEqual([]);
+  });
+});
+
+// ── activeFilterLabels ───────────────────────────────────────────────────────
+
+describe("activeFilterLabels", () => {
+  const NONE = {
+    queryMode: "simple" as const,
+    exactPhrase: false,
+    caseSensitive: false,
+    filters: {},
+  };
+
+  it("is empty when nothing is narrowing the results", () => {
+    expect(activeFilterLabels(NONE)).toEqual([]);
+    expect(activeFilterLabels({ ...NONE, filters: { types: [] } })).toEqual([]);
+  });
+
+  it("lists every active filter and toggle", () => {
+    const now = 1_700_000_000_000;
+    expect(
+      activeFilterLabels(
+        {
+          queryMode: "simple",
+          exactPhrase: true,
+          caseSensitive: true,
+          filters: {
+            types: ["document", "image"],
+            modifiedRange: { from: now - 7 * 86_400_000 },
+            pathPrefix: "/home/u",
+            titleOnly: true,
+            content: true,
+          },
+        },
+        now,
+      ),
+    ).toEqual([
+      "Type: Doc, Image",
+      "Past week",
+      "Path: /home/u",
+      "Title only",
+      "Contents",
+      "Exact phrase",
+      "Match case",
+    ]);
+  });
+
+  it("does not count Exact phrase in regex mode (the companion ignores it)", () => {
+    expect(activeFilterLabels({ ...NONE, queryMode: "regex", exactPhrase: true })).toEqual([]);
+  });
+
+  it("is empty for the state Clear filters writes", () => {
+    expect(activeFilterLabels({ ...NONE, ...CLEARED_FILTERS_PATCH })).toEqual([]);
+  });
+});
+
+// ── sortDirLabel ─────────────────────────────────────────────────────────────
+
+describe("sortDirLabel", () => {
+  it("states the current direction", () => {
+    expect(sortDirLabel("modified", "desc")).toContain("descending");
+    expect(sortDirLabel("modified", "asc")).toContain("ascending (oldest first)");
+  });
+
+  it("says the direction is fixed for relevance", () => {
+    expect(sortDirLabel("relevance", "asc")).toContain("fixed for Relevance");
   });
 });

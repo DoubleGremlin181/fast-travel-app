@@ -88,6 +88,72 @@ const FILE_TYPES: Array<{ value: FileType; label: string }> = [
 export interface ToolbarControls {
   /** Sync all control states to the given prefs + capability ping. */
   sync(prefs: LocalSearchPrefs, ping: PingResponse | null): void;
+  /**
+   * Reset every filter and toggle (same as the "Clear filters" button), then
+   * re-run the search. Used by the empty-results "Clear filters" action.
+   */
+  clearFilters(): Promise<void>;
+}
+
+/**
+ * The prefs patch that "Clear filters" writes: every filter AND every
+ * matching toggle. Query mode, sort and view are not filters and are kept.
+ */
+export const CLEARED_FILTERS_PATCH = {
+  exactPhrase: false,
+  caseSensitive: false,
+  filters: {
+    types: undefined,
+    titleOnly: undefined,
+    content: undefined,
+    pathPrefix: undefined,
+    modifiedRange: undefined,
+    createdRange: undefined,
+  },
+} as const;
+
+/**
+ * Human-readable labels for every filter/toggle that is currently narrowing
+ * the result set. Empty array = nothing active. Used to explain an empty
+ * result list ("No files match … with these filters: …").
+ */
+export function activeFilterLabels(
+  prefs: Pick<LocalSearchPrefs, "filters" | "exactPhrase" | "caseSensitive" | "queryMode">,
+  now: number = Date.now(),
+): string[] {
+  const out: string[] = [];
+  const f = prefs.filters;
+  if (f.types && f.types.length > 0) {
+    const names = f.types.map(
+      (t) => FILE_TYPES.find((d) => d.value === t)?.label ?? t,
+    );
+    out.push(`Type: ${names.join(", ")}`);
+  }
+  if (f.modifiedRange?.from || f.modifiedRange?.to) {
+    const preset = inferDatePreset(f.modifiedRange, now);
+    out.push(
+      preset === "week" ? "Past week"
+        : preset === "month" ? "Past month"
+        : preset === "year" ? "Past year"
+        : "Date modified",
+    );
+  }
+  if (f.createdRange?.from || f.createdRange?.to) out.push("Date created");
+  if (f.pathPrefix) out.push(`Path: ${f.pathPrefix}`);
+  if (f.titleOnly) out.push("Title only");
+  if (f.content) out.push("Contents");
+  // Exact phrase is ignored by the companion in regex mode, so it is not narrowing anything there.
+  if (prefs.exactPhrase && prefs.queryMode !== "regex") out.push("Exact phrase");
+  if (prefs.caseSensitive) out.push("Match case");
+  return out;
+}
+
+/** aria-label / tooltip text for the sort-direction button. */
+export function sortDirLabel(field: string, dir: "asc" | "desc"): string {
+  if (field === "relevance") return "Sort direction: best match first (fixed for Relevance)";
+  return dir === "asc"
+    ? "Sort direction: ascending (oldest first). Click to switch to descending"
+    : "Sort direction: descending (newest first). Click to switch to ascending";
 }
 
 // View toggle icon markup
@@ -182,6 +248,27 @@ export function mountToolbar(
     exactPhraseLabel.classList.toggle("ls-filter-toggle-disabled", dis);
   }
 
+  /** Reflect _queryMode on all three mode buttons (class + aria-pressed). */
+  function syncModeButtons(): void {
+    for (const [mode, btn] of Object.entries(modeBtns)) {
+      if (!btn) continue;
+      const on = mode === _queryMode;
+      btn.classList.toggle("active", on);
+      btn.setAttribute("aria-pressed", String(on));
+    }
+  }
+
+  /** Reflect sort field + direction on the direction button. */
+  function syncSortDir(): void {
+    const field = sortFieldSel.value;
+    // Ascending relevance (worst match first) is meaningless — lock the button.
+    sortDirBtn.disabled = field === "relevance";
+    const label = sortDirLabel(field, _sortDir);
+    sortDirBtn.title = label;
+    sortDirBtn.setAttribute("aria-label", label);
+    sortDirBtn.classList.toggle("asc", field !== "relevance" && _sortDir === "asc");
+  }
+
   // ── Row 1: query-mode segmented control + sort ──────────────────────────
 
   const mainRow = mkEl("div", { class: "ls-toolbar-row ls-toolbar-main" });
@@ -206,6 +293,7 @@ export function mountToolbar(
       type: "button",
       class: "ls-mode-btn",
       "data-mode": value,
+      "aria-pressed": "false",
     }, label);
     if (value === "regex") {
       btn.disabled = true;
@@ -213,6 +301,7 @@ export function mountToolbar(
     }
     btn.addEventListener("click", () => {
       _queryMode = value;
+      syncModeButtons();
       syncExactPhraseEnabled();
       void setLocalSearchPrefs({ queryMode: value }).then(onReSearch);
     });
@@ -234,6 +323,7 @@ export function mountToolbar(
     sortFieldSel.appendChild(mkEl("option", { value }, label));
   }
   sortFieldSel.addEventListener("change", () => {
+    syncSortDir();
     void setLocalSearchPrefs({
       sort: { field: sortFieldSel.value as "relevance" | "modified" },
     }).then(onReSearch);
@@ -244,9 +334,11 @@ export function mountToolbar(
   const sortDirBtn = mkEl("button", {
     type: "button",
     class: "ls-sort-dir",
-    "aria-label": "Toggle sort direction",
-    title: "Sort descending",
-  });
+    "aria-label": sortDirLabel("relevance", "desc"),
+    title: sortDirLabel("relevance", "desc"),
+  }) as HTMLButtonElement;
+  // Default sort field is relevance, where direction is fixed.
+  sortDirBtn.disabled = true;
   // Down-arrow SVG
   sortDirBtn.innerHTML =
     '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"' +
@@ -256,8 +348,7 @@ export function mountToolbar(
   sortDirBtn.addEventListener("click", () => {
     const next: "asc" | "desc" = _sortDir === "desc" ? "asc" : "desc";
     _sortDir = next;
-    sortDirBtn.title = next === "asc" ? "Sort ascending" : "Sort descending";
-    sortDirBtn.classList.toggle("asc", next === "asc");
+    syncSortDir();
     void setLocalSearchPrefs({ sort: { dir: next } }).then(onReSearch);
   });
   sortWrap.appendChild(sortDirBtn);
@@ -276,6 +367,7 @@ export function mountToolbar(
     type: "button",
     class: "ls-view-btn active",
     "data-view": "list",
+    "aria-pressed": "true",
     title: "List view",
     "aria-label": "List view",
   });
@@ -285,16 +377,24 @@ export function mountToolbar(
     type: "button",
     class: "ls-view-btn",
     "data-view": "grid",
+    "aria-pressed": "false",
     title: "Grid view",
     "aria-label": "Grid view",
   });
   gridBtn.innerHTML = ICON_GRID;
 
+  /** Reflect _view on both view buttons (class + aria-pressed). */
+  function syncViewButtons(): void {
+    listBtn.classList.toggle("active", _view === "list");
+    listBtn.setAttribute("aria-pressed", String(_view === "list"));
+    gridBtn.classList.toggle("active", _view === "grid");
+    gridBtn.setAttribute("aria-pressed", String(_view === "grid"));
+  }
+
   listBtn.addEventListener("click", () => {
     if (_view === "list") return;
     _view = "list";
-    listBtn.classList.add("active");
-    gridBtn.classList.remove("active");
+    syncViewButtons();
     void setLocalSearchPrefs({ view: "list" }).then(() => {
       (onReRender ?? onReSearch)();
     });
@@ -303,8 +403,7 @@ export function mountToolbar(
   gridBtn.addEventListener("click", () => {
     if (_view === "grid") return;
     _view = "grid";
-    gridBtn.classList.add("active");
-    listBtn.classList.remove("active");
+    syncViewButtons();
     void setLocalSearchPrefs({ view: "grid" }).then(() => {
       (onReRender ?? onReSearch)();
     });
@@ -325,20 +424,28 @@ export function mountToolbar(
   const chipsWrap = mkEl("div", { class: "ls-type-chips" });
   const chipBtns: Partial<Record<FileType, HTMLButtonElement>> = {};
 
+  /** Reflect _types on every chip (class + aria-pressed). */
+  function syncChips(): void {
+    for (const { value: v } of FILE_TYPES) {
+      const on = _types.includes(v);
+      chipBtns[v]?.classList.toggle("active", on);
+      chipBtns[v]?.setAttribute("aria-pressed", String(on));
+    }
+  }
+
   for (const { value, label } of FILE_TYPES) {
     const chip = mkEl("button", {
       type: "button",
       class: "ls-type-chip",
       "data-type": value,
+      "aria-pressed": "false",
       title: value.charAt(0).toUpperCase() + value.slice(1),
     }, label);
     chip.addEventListener("click", () => {
       const newTypes = toggleType(_types, value);
       _types = newTypes;
       // Optimistic UI update
-      for (const { value: v } of FILE_TYPES) {
-        chipBtns[v]?.classList.toggle("active", newTypes.includes(v));
-      }
+      syncChips();
       void setLocalSearchPrefs({
         filters: { types: newTypes.length > 0 ? newTypes : undefined },
       }).then(onReSearch);
@@ -469,31 +576,36 @@ export function mountToolbar(
 
   // -- Clear filters button --
 
-  const clearBtn = mkEl("button", { type: "button", class: "ls-clear-btn" }, "Clear");
-  clearBtn.addEventListener("click", () => {
-    void setLocalSearchPrefs({
-      filters: {
-        types: undefined,
-        titleOnly: undefined,
-        content: undefined,
-        pathPrefix: undefined,
-        modifiedRange: undefined,
-        createdRange: undefined,
-      },
-    }).then(() => {
-      // Reset UI immediately alongside prefs flush
-      _types = [];
-      _sortDir = _sortDir; // unchanged by clear
-      for (const { value } of FILE_TYPES) {
-        chipBtns[value]?.classList.remove("active");
-      }
-      dateSel.value = "any";
-      pathInput.value = "";
-      titleCheck.checked = false;
-      contentCheck.checked = false;
-      onReSearch();
-    });
-  });
+  const clearBtn = mkEl(
+    "button",
+    {
+      type: "button",
+      class: "ls-clear-btn",
+      title: "Reset type, date, path and all matching options",
+    },
+    "Clear filters",
+  );
+
+  async function clearFilters(): Promise<void> {
+    // Drop a pending debounced path write so it cannot re-apply the old prefix.
+    if (pathTimer !== null) {
+      clearTimeout(pathTimer);
+      pathTimer = null;
+    }
+    // Reset the UI immediately, then flush prefs and re-search.
+    _types = [];
+    syncChips();
+    dateSel.value = "any";
+    pathInput.value = "";
+    titleCheck.checked = false;
+    contentCheck.checked = false;
+    matchCaseCheck.checked = false;
+    if (exactPhraseCheck) exactPhraseCheck.checked = false;
+    await setLocalSearchPrefs(CLEARED_FILTERS_PATCH);
+    onReSearch();
+  }
+
+  clearBtn.addEventListener("click", () => void clearFilters());
   filterRow.appendChild(clearBtn);
 
   container.appendChild(filterRow);
@@ -505,15 +617,12 @@ export function mountToolbar(
 
     // Query mode
     _queryMode = prefs.queryMode;
-    for (const { value } of MODE_DEFS) {
-      const btn = modeBtns[value];
-      if (!btn) continue;
-      btn.classList.toggle("active", prefs.queryMode === value);
-      if (value === "regex") {
-        const ok = ping !== null && regexAvailable(ping);
-        btn.disabled = !ok;
-        btn.title = ok ? "" : "Not supported by your indexer";
-      }
+    syncModeButtons();
+    const regexBtn = modeBtns["regex"];
+    if (regexBtn) {
+      const ok = ping !== null && regexAvailable(ping);
+      regexBtn.disabled = !ok;
+      regexBtn.title = ok ? "" : "Not supported by your indexer";
     }
 
     // Sort field — treat legacy "created" value as "relevance" (Bug B fallback)
@@ -522,14 +631,11 @@ export function mountToolbar(
 
     // Sort direction
     _sortDir = prefs.sort.dir;
-    sortDirBtn.title = _sortDir === "asc" ? "Sort ascending" : "Sort descending";
-    sortDirBtn.classList.toggle("asc", _sortDir === "asc");
+    syncSortDir();
 
     // Type chips
     _types = prefs.filters.types ?? [];
-    for (const { value } of FILE_TYPES) {
-      chipBtns[value]?.classList.toggle("active", _types.includes(value));
-    }
+    syncChips();
 
     // Date preset
     dateSel.value = inferDatePreset(prefs.filters.modifiedRange, now);
@@ -552,9 +658,8 @@ export function mountToolbar(
 
     // View toggle
     _view = prefs.view;
-    listBtn.classList.toggle("active", _view === "list");
-    gridBtn.classList.toggle("active", _view === "grid");
+    syncViewButtons();
   }
 
-  return { sync };
+  return { sync, clearFilters };
 }
