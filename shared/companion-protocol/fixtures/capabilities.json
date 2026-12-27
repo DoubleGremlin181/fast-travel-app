@@ -68,7 +68,7 @@
       }
     },
     {
-      "name": "windows – wsearch default, Everything available",
+      "name": "windows – Everything preferred when installed, Windows Search also available",
       "ping": {
         "name": "fast-travel-companion",
         "version": "1.0.0",
@@ -76,7 +76,7 @@
         "os": "windows",
         "paired": true,
         "pairingOpen": false,
-        "defaultIndexer": "wsearch",
+        "defaultIndexer": "everything",
         "indexers": [
           {
             "id": "wsearch",
@@ -85,8 +85,8 @@
             "capabilities": {
               "booleanOps": true,
               "prefixWildcard": true,
-              "infixWildcard": false,
-              "regex": false,
+              "infixWildcard": true,
+              "regex": true,
               "pathScope": true,
               "content": true
             }
@@ -108,7 +108,7 @@
       }
     },
     {
-      "name": "macos – spotlight only (regex served via literal seeds, always degraded)",
+      "name": "macos – spotlight only (names, folders, contents; regex via literal seeds, always degraded)",
       "ping": {
         "name": "fast-travel-companion",
         "version": "1.0.0",
@@ -128,7 +128,7 @@
               "infixWildcard": true,
               "regex": true,
               "pathScope": true,
-              "content": false
+              "content": true
             }
           }
         ]

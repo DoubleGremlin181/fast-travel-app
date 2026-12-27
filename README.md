@@ -33,7 +33,7 @@ Every command is yours to configure — change the triggers, point them anywhere
 - **Groups & themes** — organize and personalize your command set, with light/dark modes and multiple styles.
 - **Browser extension** — a fast, focused new tab page plus address-bar integration.
 - **Android app** — a home-screen widget and the ability to launch installed apps straight from search.
-- **Local file search** — `s <query>` finds files on your own machine: natively on Android, and on desktop through an optional companion app for Windows, Linux and macOS ([details](#local-file-search)).
+- **Local file search** — `s <query>` finds files on your own computer through an optional companion app for Windows, macOS and Linux, and photos, videos and audio on Android ([details](#local-file-search)).
 - **Private by design** — no servers, no accounts, no ads, no tracking. Your settings stay on your device.
 
 ## Install
@@ -79,20 +79,34 @@ Every release also ships installable artifacts on the
 
 ## Local file search
 
-Off by default. Once enabled, `s <query>` shows matching files in a results view with sorting, type/date filters, list and grid layouts, and keyboard navigation.
+Off by default. Once enabled, typing `s <query>` on the new tab page (or in the Android app) shows matching files in a results view with sorting, type/date filters, list and grid layouts, and keyboard navigation.
 
-- **Android** — built in. Turn it on under **Settings → Suggestions → Local file search** and grant the media permission; results come from the device's MediaStore.
 - **Desktop browsers** — a browser extension cannot read your disk, so search is served by the **Fast Travel Companion**, a small program you run on your computer. It reuses the index your OS already maintains rather than building its own:
 
   | OS | Index used |
   |---|---|
-  | Windows | Windows Search, or [Everything](https://www.voidtools.com/) if its `es` CLI is installed |
-  | Linux | KDE Baloo, GNOME Tracker, or `plocate`/`locate` |
-  | macOS | Spotlight (`mdfind`) |
+  | Windows | [Everything](https://www.voidtools.com/) if its `es` command-line tool is installed, otherwise Windows Search |
+  | macOS | Spotlight |
+  | Linux | KDE Baloo, GNOME Tracker, or `plocate` |
 
-  Download the companion for your OS from the `Companion v…` entry on the [Releases page](https://github.com/DoubleGremlin181/fast-travel-app/releases), run it, then open the extension's **Settings → Local Search** and click **Pair**. That screen has per-OS install steps (on macOS the download must be un-quarantined, since the binary is not notarized).
+  Install it with one line, then enter the code it shows under the extension's **Settings → Local Search**:
 
-  The companion listens only on `127.0.0.1`, answers searches only for the extension you paired (a token issued during a short pairing window), and never contacts the network. Protocol details are in [`shared/companion-protocol/`](shared/companion-protocol/README.md).
+  ```sh
+  # macOS / Linux
+  curl -fsSL https://raw.githubusercontent.com/DoubleGremlin181/fast-travel-app/main/companion/install.sh | bash
+  ```
+  ```powershell
+  # Windows (PowerShell)
+  irm https://raw.githubusercontent.com/DoubleGremlin181/fast-travel-app/main/companion/install.ps1 | iex
+  ```
+
+  The companion starts when you log in, listens only on `127.0.0.1`, never connects to the internet, and answers only browsers you paired with a code. It opens files you pick with their default app, and shows programs and scripts in their folder rather than running them. `fast-travel-companion --uninstall` removes it.
+
+- **Android** — built in, no companion. Turn it on under **Settings → Suggestions → Local media search**. It finds photos, videos and audio; Android does not let apps list other apps' documents (PDFs, downloads) without a file picker, so those are not included yet.
+
+Local search works on the new tab page, not from the address bar.
+
+More: [how it works](docs/local-search/README.md) · [platform comparison](docs/local-search/platforms.md) · [security model](docs/local-search/security.md) · [companion guide](docs/local-search/companion.md).
 
 ## v1 vs v2
 

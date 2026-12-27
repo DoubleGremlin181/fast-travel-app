@@ -715,14 +715,15 @@ fun SuggestionsScreen(
             Spacer(modifier = Modifier.height(16.dp))
 
             // ── Local file search ─────────────────────────────────────────────
-            SettingsCategoryHeader(title = "Local file search")
+            SettingsCategoryHeader(title = "Local media search")
             SettingsCard {
                 // Explainer
                 ListItem(
                     headlineContent = {
                         Text(
-                            "Search on-device media and documents using the 's' keyword. " +
-                                "Results are drawn from your device's files via MediaStore.",
+                            "Search photos, videos and audio on this device with the 's' keyword. " +
+                                "Android only lets apps see other apps' documents (PDFs, downloads) " +
+                                "through a file picker, so those are not included yet.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -739,7 +740,7 @@ fun SuggestionsScreen(
                 ListItem(
                     headlineContent = {
                         Text(
-                            text = "Enable local file search",
+                            text = "Enable local media search",
                             style = MaterialTheme.typography.bodyLarge,
                             color = if (!configHasS) MaterialTheme.colorScheme.onSurface
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -747,7 +748,7 @@ fun SuggestionsScreen(
                     },
                     supportingContent = {
                         Text(
-                            text = "Search on-device files with the 's' keyword.",
+                            text = "Search this device's photos, videos and audio with the 's' keyword.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -783,7 +784,7 @@ fun SuggestionsScreen(
                         },
                         supportingContent = {
                             Text(
-                                text = "Storage access is required to search on-device files.",
+                                text = "Access to photos, videos and audio is needed to search them.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -804,7 +805,7 @@ fun SuggestionsScreen(
                     ListItem(
                         headlineContent = {
                             Text(
-                                text = "Storage permission granted",
+                                text = "Media access granted",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )

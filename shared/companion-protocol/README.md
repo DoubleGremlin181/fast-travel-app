@@ -20,31 +20,69 @@ Exit 0 = all fixtures pass; exit 1 = errors.  Use as a CI gate or pre-commit hoo
 
 ## Endpoints
 
-All endpoints are HTTP/JSON on `127.0.0.1`.
+All endpoints are HTTP/JSON on `127.0.0.1`. Requests whose `Host` header is not
+`127.0.0.1:<port>` or `localhost:<port>` are refused with 403 (this is the
+defence against DNS rebinding). Request bodies are limited to 64 KiB.
 
 ### Companion port
 
-The daemon listens on `127.0.0.1` at default port **7333**.  If that port is busy, it scans upward through **7333–7343**.  Clients discover the active port and capabilities via `GET /v1/ping`.
+The daemon listens on `127.0.0.1` at default port **7333**.  If that port is busy, it scans upward through **7333–7343**.  Clients discover the active port and capabilities via `/v1/ping`.
 
-| Method / Path   | Auth         | Request body  | Response body                    |
-|-----------------|--------------|---------------|----------------------------------|
-| `GET /v1/ping`  | none         | —             | `PingResponse`                   |
-| `POST /v1/pair` | Origin-check | `PairRequest` | `PairResponse` or `ErrorResponse`|
-| `POST /v1/search`| Bearer token| `SearchRequest`| `SearchResponse` or `ErrorResponse`|
-| `POST /v1/open` | Bearer token | `OpenRequest` | `OpenResponse` or `ErrorResponse`|
+| Method / Path | Auth | Request body | Response body |
+|---|---|---|---|
+| `GET` or `POST /v1/ping[?c=<nonce>]` | none | — | `PingResponse` |
+| `POST /v1/pair` | extension Origin + pairing code | `PairRequest` | `PairResponse` or `ErrorResponse` |
+| `POST /v1/search` | Bearer token | `SearchRequest` | `SearchResponse` or `ErrorResponse` |
+| `POST /v1/open` | Bearer token | `OpenRequest` | `OpenResponse` or `ErrorResponse` |
 
-**Auth:** authenticated endpoints require `Authorization: Bearer <token>` where the token was
-obtained from `POST /v1/pair`.  The companion validates the Origin header on `/v1/pair` to
-prevent cross-site request forgery; it rejects origins that are not the extension's own
-`chrome-extension://` or `moz-extension://` origin.
+`GET /setup` and `POST /setup/*` serve the companion's own setup page and are
+not part of the client contract.
 
-### WebSocket: `GET /v1/stream`
+### Pairing
 
-A WebSocket endpoint for push notifications from the companion to the extension (e.g. index
-rebuild complete, indexer state changed).  Frame format is TBD and not schematised in this
-task.  Frames are JSON objects with at minimum a `type` string field.  Authentication is
-established by passing the Bearer token as a query parameter `?token=<token>` on the initial
-HTTP upgrade request.
+1. The user starts the companion (again). It opens `/setup?k=<key>` — the key
+   exists only in the user's config directory — which opens a five-minute
+   pairing window and shows a six-digit code.
+2. The client sends `POST /v1/pair` with `{clientName, code}`. Its `Origin`
+   must be `chrome-extension://…` or `moz-extension://…`.
+3. On success the response carries a token for that Origin alone. The window
+   closes; a code works once.
+
+Errors: `unauthorized` (not an extension origin), `pairing_closed` (no open
+window), `bad_code` (wrong code; five wrong codes close the window) — all 403.
+
+### Authentication
+
+Authenticated endpoints require `Authorization: Bearer <token>` **and** the
+`Origin` the token was issued to. Each paired client has its own token.
+
+### Verifying the companion
+
+Before sending its token anywhere, a client should confirm the daemon holds
+it: `POST /v1/ping?c=<random nonce>` returns
+`proof = hex(HMAC-SHA256(token, nonce))` when the caller's Origin is paired.
+(POST, because browsers omit `Origin` on an extension's GET requests.) A daemon
+that cannot produce the proof must not be sent the token.
+
+`PingResponse.paired` describes the calling Origin only.
+
+### Search limits
+
+`query` ≤ 1024 bytes; `pageSize` defaults to 50 and is capped at 200; at most
+16 `OR` alternatives; 10-second time limit (504). An unknown `queryMode` is
+`unsupported_mode`.
+
+### Opening files
+
+`POST /v1/open` accepts only an absolute, non-network path that the companion
+returned from a recent search. Files that would execute when opened are
+revealed in the file manager instead, as if `reveal` were true.
+
+### Protocol version
+
+`PingResponse.protocolVersion` is currently `1`. Additive changes (new optional
+fields, new error codes) keep it; breaking changes raise it. Clients state the
+range they accept and report a mismatch to the user.
 
 ---
 
@@ -186,8 +224,8 @@ platform scenarios:
 |----------|-----------------|-------|
 | Linux KDE | `baloo` | plocate available for regex routing |
 | Linux (plocate only) | `plocate` | No content search |
-| Windows | `wsearch` | Everything available for regex/wildcard |
-| macOS | `spotlight` | File-name search via `mdfind`; regex served from literal seeds (always `degraded`) |
+| Windows | `wsearch` | Everything, when installed, is preferred and serves regex natively |
+| macOS | `spotlight` | Names, files inside matching folders, and contents on request, via `mdfind`; regex served from literal seeds (always `degraded`) |
 | Android | `mediastore` | Reports `os: "android"`; no regex, no content |
 
 > **Android detection:** Android devices report `os: "android"` in the `PingResponse`. The `defaultIndexer` is `"mediastore"` as a secondary signal.

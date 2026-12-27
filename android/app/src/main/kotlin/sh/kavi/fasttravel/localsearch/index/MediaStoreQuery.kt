@@ -67,7 +67,7 @@ private fun Array<String>?.contentEquals(other: Array<String>?): Boolean {
  * Regex mode:
  *   Uses [regexSeeds] to extract required literal fragments. If any alternative
  *   has no usable seed (broad=true), no name filter is applied. Otherwise,
- *   generates: `DISPLAY_NAME LIKE ? [OR DISPLAY_NAME LIKE ?]…`
+ *   generates: `(DISPLAY_NAME LIKE ? OR DATA LIKE ?) [OR …]`
  *
  * Simple / Wildcard mode:
  *   Iterates [orBranches]; for each branch, [positiveSeed] extracts the longest
@@ -82,8 +82,10 @@ fun buildSelection(node: Node, mode: QueryMode): Selection {
         val pattern = node.value ?: ""
         val (seeds, broad) = regexSeeds(pattern)
         if (broad) return Selection(null, null)
-        val clauses = seeds.map { "$COL_DISPLAY_NAME LIKE ?" }
-        val args    = seeds.map { "%$it%" }.toTypedArray()
+        // A regex is matched against the name or the path, so a seed may only
+        // appear in the path ("path:.*/invoices/.*").
+        val clauses = seeds.map { "($COL_DISPLAY_NAME LIKE ? OR $COL_DATA LIKE ?)" }
+        val args    = seeds.flatMap { listOf("%$it%", "%$it%") }.toTypedArray()
         return Selection(clauses.joinToString(" OR "), args)
     }
 
@@ -121,8 +123,10 @@ fun buildSelection(node: Node, mode: QueryMode): Selection {
  *     projection only when available; [MediaStore.MediaColumns.DATA] is always
  *     projected and used as the canonical path (deprecated on API 29+ but still
  *     populated on all supported devices in the minSdk-26 target range).
- *   - LIMIT is appended to the sortOrder string (SQLite extension supported by
- *     MediaStore on API 26+, matching the app's minSdk).
+ *   - The candidate cap is passed as QUERY_ARG_LIMIT on API 30+, where
+ *     MediaStore rejects a LIMIT smuggled into the sort order ("Invalid token
+ *     LIMIT"). Older versions ignore that argument, and accept the LIMIT in the
+ *     sort order instead.
  *
  * Pure-function coverage: [buildSelection] is unit-tested; this class is verified
  * on-device (ContentResolver is not available in JVM unit tests).
@@ -146,13 +150,17 @@ class MediaStoreSearcher(private val contentResolver: ContentResolver) {
             add(MediaStore.MediaColumns.MIME_TYPE)
         }.toTypedArray()
 
-        val uri       = MediaStore.Files.getContentUri("external")
-        val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC LIMIT $CANDIDATE_LIMIT"
+        val uri = MediaStore.Files.getContentUri("external")
 
         val candidates = mutableListOf<FileResult>()
 
-        contentResolver.query(uri, projection, sel.selection, sel.selectionArgs, sortOrder)
-            ?.use { cursor ->
+        val cursor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            contentResolver.query(uri, projection, limitedQueryArgs(sel, CANDIDATE_LIMIT), null)
+        } else {
+            val sortOrder = "${MediaStore.MediaColumns.DATE_MODIFIED} DESC LIMIT $CANDIDATE_LIMIT"
+            contentResolver.query(uri, projection, sel.selection, sel.selectionArgs, sortOrder)
+        }
+        cursor?.use { cursor ->
                 val idxName     = cursor.getColumnIndexOrThrow(MediaStore.MediaColumns.DISPLAY_NAME)
                 val idxData     = cursor.getColumnIndex(MediaStore.MediaColumns.DATA)
                 val idxRelPath  = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -213,3 +221,17 @@ class MediaStoreSearcher(private val contentResolver: ContentResolver) {
         }
     }
 }
+
+/**
+ * Query arguments for API 30+: selection, newest-first order and the candidate
+ * cap, each as its own argument.
+ */
+@androidx.annotation.RequiresApi(Build.VERSION_CODES.R)
+internal fun limitedQueryArgs(sel: Selection, limit: Int): android.os.Bundle =
+    android.os.Bundle().apply {
+        sel.selection?.let { putString(ContentResolver.QUERY_ARG_SQL_SELECTION, it) }
+        sel.selectionArgs?.let { putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, it) }
+        putStringArray(ContentResolver.QUERY_ARG_SORT_COLUMNS, arrayOf(MediaStore.MediaColumns.DATE_MODIFIED))
+        putInt(ContentResolver.QUERY_ARG_SORT_DIRECTION, ContentResolver.QUERY_SORT_DIRECTION_DESCENDING)
+        putInt(ContentResolver.QUERY_ARG_LIMIT, limit)
+    }

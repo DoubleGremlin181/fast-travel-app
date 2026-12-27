@@ -24,13 +24,17 @@ fast-travel-app/
 │   │   ├── autostart/  # login autostart (XDG .desktop, Windows Run key, macOS LaunchAgent)
 │   │   ├── config/     # companion-local JSON config (port, preferred indexer, allowed origins)
 │   │   ├── index/      # Indexer backends (Linux Baloo/Tracker/plocate, Windows Search/Everything, macOS Spotlight) + Registry
-│   │   ├── pairing/    # bearer-token security, pairing window
+│   │   ├── pairing/    # per-browser tokens, one-time pairing code, revoke
+│   │   ├── proc/       # OS-specific child-process handling (hidden windows on Windows)
 │   │   ├── protocol/   # wire types (PingResponse, SearchRequest, …)
 │   │   ├── query/      # query parser (simple, glob, regex modes)
-│   │   └── server/     # loopback HTTP server + per-OS file opener
+│   │   └── server/     # loopback HTTP API, keyed setup page, per-OS file opener
+│   ├── install.sh      # one-line installer for macOS/Linux (checksum + signing-team check)
+│   ├── install.ps1     # one-line installer for Windows
 │   └── scripts/
 │       ├── build.sh    # cross-compile to companion/dist/ (linux-amd64, linux-arm64, windows-amd64, macos-universal)
-│       └── makefat/    # joins the darwin amd64+arm64 builds into one universal binary (lipo replacement)
+│       ├── makefat/    # joins the darwin amd64+arm64 builds into one universal binary (lipo replacement)
+│       └── sign-macos.sh # developer-certificate signing used by the release workflow
 ├── shared/
 │   ├── config/         # default-config.json + config.schema.json
 │   └── test-fixtures/  # JSON fixtures shared by extension and Android tests
@@ -120,9 +124,13 @@ The companion daemon versions **independently** of the extension/Android app and
 - **Manual:** Actions → Companion Release → Run workflow → enter a version (e.g. `1.0.0`).
 - **Tag push:** push a `companion-v*` tag (e.g. `git tag companion-v1.0.0 && git push --tags`); the workflow derives the version from the tag.
 
-Both paths cross-compile all targets on a single `ubuntu-latest` runner (`linux-amd64`, `linux-arm64`, `windows-amd64.exe`, `macos-universal`), generate a `SHA256SUMS` file, and publish a GitHub Release with all five files attached. The macOS binary is ad-hoc signed by the Go linker but not notarized, so the install guide has users clear the quarantine flag. Uses only `GITHUB_TOKEN` — no additional secrets required.
+The workflow has three jobs: **build** (Linux: vet, test, cross-compile `linux-amd64`, `linux-arm64`, `windows-amd64.exe`, `macos-universal`), **sign-macos** (macOS runner: `companion/scripts/sign-macos.sh`), and **publish** (GitHub Release with the four binaries and `SHA256SUMS`).
 
-Distribution is **GitHub Releases only** (no store submission). AppImage packaging is a future enhancement.
+- The release is published with `make_latest: false`. The app release must stay "latest": the README's Chrome link and the extension's update check read `/releases/latest`.
+- macOS signing uses a developer certificate without notarization (same approach as the DockDoor fork). It needs the `SIGNING_CERT_P12` and `SIGNING_CERT_PASSWORD` secrets; without them the binary ships ad-hoc signed and the job warns. The signing team must match `TEAM_ID` in `companion/install.sh`.
+- Users install with `companion/install.sh` / `companion/install.ps1`, which are fetched from `main` — changes to them take effect without a release.
+
+Distribution is **GitHub Releases only** (no store submission). Design, platform differences and the security model are documented in `docs/local-search/`.
 
 ## CI Secrets (for maintainers)
 
@@ -137,6 +145,8 @@ All secrets live in **GitHub → Settings → Secrets and variables → Actions*
 | `FIREFOX_API_KEY` | Firefox AMO API | [addons.mozilla.org/developers](https://addons.mozilla.org/developers/) |
 | `FIREFOX_API_SECRET` | Firefox AMO API | addons.mozilla.org |
 | `GOOGLE_PLAY_SERVICE_ACCOUNT_JSON` | Play Store publish | [Google Play Console](https://play.google.com/console) |
+| `SIGNING_CERT_P12` | macOS companion signing certificate (.p12, base64) — optional | Keychain Access → export |
+| `SIGNING_CERT_PASSWORD` | Password of that .p12 — optional | Chosen at export |
 
 The four `CHROME_*` secrets (client id/secret, refresh token, extension id) were
 retired in July 2026: the Chrome Web Store rejected the extension under the
@@ -148,4 +158,6 @@ Single Purpose policy (issue #36), so the Chrome build is distributed via the
 - **Native Android over web wrapper:** The app uses device-specific APIs (installed app detection, home screen widget, WorkManager for background refresh) that aren't available in a WebView wrapper.
 - **Config URL model:** Users point the app/extension at a hosted JSON file. This lets config be shared across devices and updated without a new app release.
 - **Shared test fixtures:** `shared/test-fixtures/` contains JSON fixtures used by both the extension (Vitest) and Android (JUnit5) to ensure behavioral parity.
+- **Local file search reuses OS indexes:** the companion (desktop) and the Android app never build their own file index; they query the platform's (Windows Search/Everything, Spotlight, Baloo/Tracker/plocate, MediaStore) for a superset of candidates and apply shared matching and ranking on top. Parity between the Go and Kotlin pipelines is held by `shared/companion-protocol/fixtures/`.
+- **Companion trust model:** loopback + Host check, extension-only origins, a one-time code from a setup page that only the companion can open, per-browser tokens, and the extension verifying the companion before sending its token. See `docs/local-search/security.md` before changing any of it.
 - **Firefox manifest merging:** `manifest.firefox.json` is deep-merged over `manifest.json` at build time by `extension/scripts/build.mjs`, not maintained as a separate full manifest.

@@ -94,15 +94,16 @@ class MediaStoreQueryTest {
 
     @Test
     fun `buildSelection regex seedBased`() {
-        // regex mode: seeds from regexSeeds("foo|bar") = ["foo", "bar"] → DISPLAY_NAME only
+        // regex mode: seeds from regexSeeds("foo|bar") = ["foo", "bar"], matched
+        // against name or path (a regex may match only via the path)
         val node = parse("foo|bar", QueryMode.REGEX)
         val sel = buildSelection(node, QueryMode.REGEX)
         assertEquals(
-            "_display_name LIKE ? OR _display_name LIKE ?",
+            "(_display_name LIKE ? OR _data LIKE ?) OR (_display_name LIKE ? OR _data LIKE ?)",
             sel.selection,
         )
         assertArrayEquals(
-            arrayOf("%foo%", "%bar%"),
+            arrayOf("%foo%", "%foo%", "%bar%", "%bar%"),
             sel.selectionArgs,
         )
     }

@@ -82,16 +82,24 @@ Local file search is optional and off by default. File names and paths are read 
 show you results and **never leave your device**:
 
 - On desktop, the extension sends your query to the Fast Travel Companion over the
-  loopback address (`127.0.0.1`). The companion queries your operating system's existing
-  file index, accepts requests only from the extension you paired it with, and makes no
-  network connections.
+  loopback address (`127.0.0.1`). The companion is a separate program you install. It:
+  - queries your operating system's existing file index (and, if you tick "Contents",
+    that index's record of file text);
+  - answers only browsers you paired with a code shown on its own setup page;
+  - opens a file with its default app when you pick it in the results — programs and
+    scripts are shown in their folder instead of being run;
+  - adds itself to your login startup, and keeps its pairings, settings and a small
+    log (no queries or file names) in its own folder in your user profile;
+  - makes no network connections.
+
+  `fast-travel-companion --uninstall` removes the startup entry and that folder.
 - On Android, the app queries the system media index directly.
 
 ## Android permissions
 
-- **Media / storage access** (`READ_MEDIA_*`, or `READ_EXTERNAL_STORAGE` on Android 12
-  and earlier) — requested only when you enable local file search, so the app can find
-  files on your device.
+- **Photo, video and audio access** (`READ_MEDIA_*`, or `READ_EXTERNAL_STORAGE` on
+  Android 12 and earlier) — requested only when you enable local media search, so the
+  app can find those files on your device. They are never uploaded.
 
 - **Internet / network state** — fetch your config URL and search suggestions, as
   described above.
