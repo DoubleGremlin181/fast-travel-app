@@ -44,7 +44,7 @@
         "id": {
           "type": "string",
           "minLength": 1,
-          "description": "Stable machine id. Well-known values: baloo, tracker, plocate, wsearch, everything, mediastore."
+          "description": "Stable machine id. Well-known values: baloo, tracker, plocate, wsearch, everything, spotlight, mediastore."
         },
         "name": {
           "type": "string",

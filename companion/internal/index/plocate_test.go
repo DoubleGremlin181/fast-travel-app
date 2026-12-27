@@ -467,3 +467,66 @@ func TestPlocate_CapHit_Degraded(t *testing.T) {
 		t.Error("expected degraded=true when backend returns exactly the candidate cap (500 paths)")
 	}
 }
+
+// --- home-first pass and glob-safe patterns ---
+
+func TestPlocate_HomePassRunsFirstWithLargerCap(t *testing.T) {
+	dir := t.TempDir()
+	inHome := filepath.Join(dir, "home-report.txt")
+	elsewhere := filepath.Join(dir, "sys-report.txt")
+	writeTestFile(t, inHome)
+	writeTestFile(t, elsewhere)
+
+	fr := &fakeRunner{stdouts: []string{inHome + "\n", elsewhere + "\n" + inHome + "\n"}}
+	idx := index.NewPlocateIndexer(fr)
+	idx.Bin = "plocate"
+	idx.Home = "/home/me/"
+
+	ast, _ := query.Parse("report", query.ModeSimple)
+	got, degraded, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if degraded {
+		t.Error("degraded should be false below both caps")
+	}
+	if len(fr.calls) != 2 {
+		t.Fatalf("calls=%d want 2 (home pass, then whole disk)", len(fr.calls))
+	}
+	if got, want := strings.Join(fr.calls[0].args, " "), "-i -A -l 2000 -- report /home/me/"; got != want {
+		t.Errorf("home pass args=%q want %q", got, want)
+	}
+	if got, want := strings.Join(fr.calls[1].args, " "), "-i -l 500 -- report"; got != want {
+		t.Errorf("whole-disk args=%q want %q", got, want)
+	}
+	if len(got) != 2 || got[0].Path != inHome {
+		t.Errorf("results=%v want home hit first, duplicates removed", got)
+	}
+}
+
+func TestPlocate_NoHomeMeansSingleLookup(t *testing.T) {
+	fr := &fakeRunner{}
+	idx := index.NewPlocateIndexer(fr)
+	idx.Bin = "plocate"
+	ast, _ := query.Parse("report", query.ModeSimple)
+	if _, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fr.calls) != 1 {
+		t.Errorf("calls=%d want 1", len(fr.calls))
+	}
+}
+
+func TestPlocate_GlobMetacharactersAreMatchedLiterally(t *testing.T) {
+	fr := &fakeRunner{}
+	idx := index.NewPlocateIndexer(fr)
+	idx.Bin = "plocate"
+	// A bare "[draft]" would be read by locate as a whole-path glob.
+	ast := query.Node{Op: "phrase", Field: "name", Value: "[draft]"}
+	if _, _, err := idx.Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := fr.calls[0].args[len(fr.calls[0].args)-1]; got != `*\[draft]*` {
+		t.Errorf("pattern=%q want %q", got, `*\[draft]*`)
+	}
+}

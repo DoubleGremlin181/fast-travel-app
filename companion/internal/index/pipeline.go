@@ -2,6 +2,7 @@ package index
 
 import (
 	"context"
+	"os"
 	"sort"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 //  2. Fetch candidates from the indexer.
 //  3. Post-filter with the matcher for correctness:
 //     - TitleOnly=false: broaden each "name"-scoped leaf to also match "path",
-//       so a plain term like "report" matches both filenames and path components.
+//     so a plain term like "report" matches both filenames and path components.
 //     - TitleOnly=true: coerce all leaf fields to "name" so path-only hits are excluded.
 //  4. Apply request filters (Types, ModifiedRange, CreatedRange, PathPrefix).
 //  5. Score each result (nameBucket×10 + historyBoost + recency).
@@ -187,7 +188,7 @@ func collectTerms(n query.Node) []string {
 		// "not": intentionally skipped — negative terms must not influence scoring.
 		case "term", "phrase":
 			terms = append(terms, n.Value)
-		// "regex": intentionally excluded from scoring
+			// "regex": intentionally excluded from scoring
 		}
 	}
 	walk(n)
@@ -249,11 +250,23 @@ func applyFilters(results []protocol.FileResult, f protocol.Filters) []protocol.
 }
 
 // Scoring weights:
+//
 //   - nameBucket × 10: name-prefix match = 30, name-substring = 20,
 //     path-only match = 10, no match = 0.
+//
 //   - historyBoost = 5: result ID appears in req.History.
+//
 //   - recency = ModifiedAt / 2e13: small tiebreaker in [0, 1) for reasonable
 //     timestamps (≈ 0.05–0.065 for years 2001–2011); 0 when ModifiedAt is 0.
+//
+//   - homeBoost = 12: the file is under the user's home directory. Whole-disk
+//     indexes return system files too; a name-substring match on one of the
+//     user's own files (20+12) should beat a name-prefix match on a system
+//     file (30). Indexes that only cover user folders are unaffected.
+//
+//   - noisePenalty = −15: the file sits in a hidden directory or a dependency
+//     folder (see isNoisePath). A name match there (20–30) drops below an
+//     ordinary name match but stays above nothing, so it is still findable.
 //
 // Scoring is intentionally light — OS indexers do their own ranking; we only
 // re-rank lightly to surface name-matches above path-only hits (issue #25).
@@ -298,7 +311,50 @@ func scoreResult(r protocol.FileResult, terms []string, history []string) float6
 		recency = float64(r.ModifiedAt) / 2e13
 	}
 
-	return float64(nameBucket*10) + historyBoost + recency
+	penalty := 0.0
+	if isNoisePath(r.Path, terms) {
+		penalty = 15
+	}
+
+	homeBoost := 0.0
+	if homeDir != "" && strings.HasPrefix(r.Path, homeDir) {
+		homeBoost = 12
+	}
+
+	return float64(nameBucket*10) + historyBoost + homeBoost + recency - penalty
+}
+
+// homeDir is the user's home directory with a trailing separator, or "" when
+// it is unknown or is the filesystem root (where the boost would be meaningless).
+var homeDir = func() string {
+	home, err := os.UserHomeDir()
+	if err != nil || len(home) <= 1 {
+		return ""
+	}
+	return strings.TrimRight(home, `/\`) + string(os.PathSeparator)
+}()
+
+// noiseDirs are directory names that hold machine-managed files in bulk.
+var noiseDirs = map[string]bool{"node_modules": true, "__pycache__": true}
+
+// isNoisePath reports whether path lies inside a hidden directory (a segment
+// starting with '.') or a dependency folder, or is itself a hidden file. Whole-
+// disk indexes (plocate, Everything) are dominated by such paths — caches,
+// package stores, VCS internals — which would otherwise outrank the documents
+// a person is looking for. A query with a term that itself starts with '.'
+// (".bashrc", ".config") is asking for hidden files, so nothing is penalised.
+func isNoisePath(path string, terms []string) bool {
+	for _, t := range terms {
+		if strings.HasPrefix(t, ".") {
+			return false
+		}
+	}
+	for _, seg := range strings.FieldsFunc(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if noiseDirs[seg] || (len(seg) > 1 && seg[0] == '.' && seg != "..") {
+			return true
+		}
+	}
+	return false
 }
 
 // sortResults sorts results in-place according to the sort spec. Missing Field

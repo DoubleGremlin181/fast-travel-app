@@ -9,9 +9,9 @@
 #   fast-travel-companion-linux-amd64
 #   fast-travel-companion-linux-arm64
 #   fast-travel-companion-windows-amd64.exe
+#   fast-travel-companion-macos-universal   (Intel + Apple Silicon)
 #
-# Phase 4 follow-up: AppImage wrapping and the GitHub release workflow are not
-# handled here; add them separately when Windows packaging is ready.
+# Publishing is handled by .github/workflows/companion-release.yml.
 set -eu
 
 # Resolve the directory containing this script, then find the companion root
@@ -47,6 +47,14 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o 
 # windows/amd64
 echo "  -> windows/amd64"
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/fast-travel-companion-windows-amd64.exe "$PKG"
+
+# macOS: one universal binary holding both architectures, so users never have
+# to pick. The Go linker ad-hoc signs each slice, which Apple Silicon requires.
+echo "  -> darwin/amd64 + darwin/arm64 (universal)"
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/.darwin-amd64 "$PKG"
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/.darwin-arm64 "$PKG"
+go run ./scripts/makefat dist/fast-travel-companion-macos-universal dist/.darwin-amd64 dist/.darwin-arm64
+rm -f dist/.darwin-amd64 dist/.darwin-arm64
 
 echo ""
 echo "Built:"

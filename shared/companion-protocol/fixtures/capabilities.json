@@ -108,6 +108,33 @@
       }
     },
     {
+      "name": "macos – spotlight only (regex served via literal seeds, always degraded)",
+      "ping": {
+        "name": "fast-travel-companion",
+        "version": "1.0.0",
+        "protocolVersion": 1,
+        "os": "macos",
+        "paired": true,
+        "pairingOpen": false,
+        "defaultIndexer": "spotlight",
+        "indexers": [
+          {
+            "id": "spotlight",
+            "name": "Spotlight",
+            "available": true,
+            "capabilities": {
+              "booleanOps": true,
+              "prefixWildcard": true,
+              "infixWildcard": true,
+              "regex": true,
+              "pathScope": true,
+              "content": false
+            }
+          }
+        ]
+      }
+    },
+    {
       "name": "android – MediaStore only, no regex",
       "ping": {
         "name": "fast-travel-companion",

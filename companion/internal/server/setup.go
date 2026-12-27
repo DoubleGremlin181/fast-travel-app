@@ -114,7 +114,7 @@ const setupHTML = `<!DOCTYPE html>
     <strong>Pair the browser extension</strong>
     <ol>
       <li>Click <strong>Open Pairing Window</strong> below.</li>
-      <li>Open the Fast Travel extension popup in your browser and click <strong>Pair</strong>.</li>
+      <li>In the Fast Travel extension, open <strong>Settings → Local Search</strong> and click <strong>Pair now</strong>.</li>
       <li>The window stays open for 5 minutes — pair before it expires.</li>
     </ol>
     <button id="pairBtn" onclick="openPairingWindow()">Open Pairing Window</button>
@@ -134,7 +134,7 @@ const setupHTML = `<!DOCTYPE html>
         const r = await fetch('/v1/pairing/open', { method: 'POST' });
         if (r.ok) {
           btn.textContent = 'Window open';
-          msg.textContent = 'Pairing window is open. Click Pair in the extension now.';
+          msg.textContent = 'Pairing window is open. Click Pair now in the extension settings.';
         } else {
           const j = await r.json().catch(() => ({}));
           btn.textContent = 'Open Pairing Window';

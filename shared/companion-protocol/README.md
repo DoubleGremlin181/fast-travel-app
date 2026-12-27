@@ -179,7 +179,7 @@ in order (e.g. `"annual report"` matches `annual report.pdf` but NOT `annual_rep
 
 ## 4. Capabilities matrix
 
-See [`fixtures/capabilities.json`](./fixtures/capabilities.json) for the four documented
+See [`fixtures/capabilities.json`](./fixtures/capabilities.json) for the five documented
 platform scenarios:
 
 | Scenario | `defaultIndexer` | Notes |
@@ -187,6 +187,7 @@ platform scenarios:
 | Linux KDE | `baloo` | plocate available for regex routing |
 | Linux (plocate only) | `plocate` | No content search |
 | Windows | `wsearch` | Everything available for regex/wildcard |
+| macOS | `spotlight` | File-name search via `mdfind`; regex served from literal seeds (always `degraded`) |
 | Android | `mediastore` | Reports `os: "android"`; no regex, no content |
 
 > **Android detection:** Android devices report `os: "android"` in the `PingResponse`. The `defaultIndexer` is `"mediastore"` as a secondary signal.

@@ -2,6 +2,7 @@ package index_test
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/index"
@@ -563,5 +564,61 @@ func TestSearch_EmptyQueryError(t *testing.T) {
 	_, err := index.Search(context.Background(), idx, req)
 	if err == nil {
 		t.Error("Search with an empty query should return an error")
+	}
+}
+
+// Files inside hidden or dependency folders rank below ordinary name matches,
+// unless the query itself asks for a dot-name.
+func TestSearch_NoisePathsRankBelowDocuments(t *testing.T) {
+	items := []protocol.FileResult{
+		{ID: "/home/u/.cache/app/report.bin", Name: "report.bin", Path: "/home/u/.cache/app/report.bin", ModifiedAt: 9e12},
+		{ID: "/home/u/proj/node_modules/x/report.js", Name: "report.js", Path: "/home/u/proj/node_modules/x/report.js", ModifiedAt: 9e12},
+		{ID: "/home/u/Documents/Annual Report.pdf", Name: "Annual Report.pdf", Path: "/home/u/Documents/Annual Report.pdf", ModifiedAt: 1e12},
+	}
+	resp, err := index.Search(context.Background(), index.NewMemIndexer(items, protocol.Capabilities{}), protocol.SearchRequest{Query: "report", QueryMode: query.ModeSimple})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Results) != 3 {
+		t.Fatalf("results=%d want 3 (noise is ranked down, not removed)", len(resp.Results))
+	}
+	if resp.Results[0].Name != "Annual Report.pdf" {
+		t.Errorf("top=%q want the document, not a cache/dependency file", resp.Results[0].Name)
+	}
+
+	// A dot-query is a request for hidden files: no penalty.
+	hidden := []protocol.FileResult{
+		{ID: "/home/u/.bashrc", Name: ".bashrc", Path: "/home/u/.bashrc"},
+		{ID: "/home/u/notes/my.bashrc.txt", Name: "my.bashrc.txt", Path: "/home/u/notes/my.bashrc.txt"},
+	}
+	resp, err = index.Search(context.Background(), index.NewMemIndexer(hidden, protocol.Capabilities{}), protocol.SearchRequest{Query: ".bashrc", QueryMode: query.ModeSimple})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.Results[0].Name != ".bashrc" {
+		t.Errorf("top=%q want .bashrc", resp.Results[0].Name)
+	}
+}
+
+// The user's own files outrank system files even when the system file has the
+// stronger name match.
+func TestSearch_HomeFilesOutrankSystemFiles(t *testing.T) {
+	defer index.SetHomeDir("/home/u/")()
+	items := []protocol.FileResult{
+		{ID: "/usr/share/terminfo/r/report+da2", Name: "report+da2", Path: "/usr/share/terminfo/r/report+da2"},
+		{ID: "/home/u/Documents/Quarterly Report.pdf", Name: "Quarterly Report.pdf", Path: "/home/u/Documents/Quarterly Report.pdf"},
+		{ID: "/home/u/.cache/report.tmp", Name: "report.tmp", Path: "/home/u/.cache/report.tmp"},
+	}
+	resp, err := index.Search(context.Background(), index.NewMemIndexer(items, protocol.Capabilities{}), protocol.SearchRequest{Query: "report", QueryMode: query.ModeSimple})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order []string
+	for _, r := range resp.Results {
+		order = append(order, r.Name)
+	}
+	want := "Quarterly Report.pdf,report+da2,report.tmp"
+	if got := strings.Join(order, ","); got != want {
+		t.Errorf("order=%s want %s", got, want)
 	}
 }

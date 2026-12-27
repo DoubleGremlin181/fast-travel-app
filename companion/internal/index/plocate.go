@@ -18,13 +18,28 @@ const (
 	plocateLimitN = 500
 )
 
+// plocateHomeLimit caps the home-directory pass (see PlocateIndexer.Home). It
+// is larger than the whole-disk cap because this is where the files a person
+// is looking for live, and a home directory still holds plenty of cache and
+// dependency folders that the pipeline ranks down afterwards.
+const (
+	plocateHomeLimit  = "2000"
+	plocateHomeLimitN = 2000
+)
+
 // PlocateIndexer queries the plocate (or locate) mlocate-compatible database.
 // It prefers the plocate binary and falls back to locate.
 type PlocateIndexer struct {
 	runner Runner
 	// Bin is the resolved binary path selected at construction time.
 	// Exported so callers and tests can verify which binary was chosen.
-	Bin   string
+	Bin string
+	// Home, when set, is searched first and with a larger cap. The locate
+	// database covers the whole disk in directory order, so a common word can
+	// fill the whole-disk cap with system files before reaching /home; without
+	// this pass the user's own documents may never become candidates. Detect
+	// sets it to the user's home directory; it is empty by default.
+	Home  string
 	avail bool
 }
 
@@ -88,31 +103,26 @@ func (p *PlocateIndexer) Capabilities() protocol.Capabilities {
 func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode, _ protocol.SearchRequest) ([]protocol.FileResult, bool, error) {
 	if pat, ok := RegexPattern(ast); ok {
 		seeds, broad := RegexSeeds(pat)
-		var all []string
 		if broad {
 			// No required literal ≥ 2 chars: fall back to a capped whole-index scan
 			// using "/" as the seed (every absolute path contains "/"). The RE2
 			// matcher in the pipeline performs precision filtering over this superset.
-			out, err := p.runner.Run(ctx, p.Bin, "-i", "-l", plocateLimit, "--", "/")
+			seeds = []string{"/"}
+		}
+		var all []string
+		for _, seed := range seeds {
+			paths, _, err := p.candidates(ctx, seed)
 			if err != nil {
 				return nil, true, err
 			}
-			all = parsePlocatePaths(out)
-		} else {
-			for _, seed := range seeds {
-				out, err := p.runner.Run(ctx, p.Bin, "-i", "-l", plocateLimit, "--", seed)
-				if err != nil {
-					return nil, true, err
-				}
-				all = append(all, parsePlocatePaths(out)...)
-			}
+			all = append(all, paths...)
 		}
 		// degraded=true: results are candidates from a substring superset query,
 		// not a true regex index match. The pipeline matcher filters for precision.
 		return normalizeAndDedupe(all), true, nil
 	}
 
-	// Substring mode: one invocation per OR branch with a resolvable seed.
+	// Substring mode: one lookup per OR branch with a resolvable seed.
 	var all []string
 	degraded := false
 	for _, branch := range ORBranches(ast) {
@@ -121,12 +131,11 @@ func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode
 			// No positive literal anchor (e.g. pure negation); skip this branch.
 			continue
 		}
-		out, err := p.runner.Run(ctx, p.Bin, "-i", "-l", plocateLimit, "--", seed)
+		paths, capped, err := p.candidates(ctx, seed)
 		if err != nil {
 			continue
 		}
-		paths := parsePlocatePaths(out)
-		if len(paths) >= plocateLimitN {
+		if capped {
 			// Cap hit: the index returned exactly the limit, so results may be
 			// incomplete. Signal degraded so the count is not presented as exact.
 			degraded = true
@@ -134,6 +143,50 @@ func (p *PlocateIndexer) Query(ctx context.Context, ast query.Node, _ query.Mode
 		all = append(all, paths...)
 	}
 	return normalizeAndDedupe(all), degraded, nil
+}
+
+// candidates returns the paths containing seed (case-insensitively): first
+// those under Home, when it is set, then those anywhere on disk. capped reports
+// whether either lookup filled its limit. A failing home lookup is ignored — the
+// whole-disk lookup still answers — but a failing whole-disk lookup is an error.
+func (p *PlocateIndexer) candidates(ctx context.Context, seed string) (paths []string, capped bool, err error) {
+	pattern := plocatePattern(seed)
+	if p.Home != "" {
+		home := plocatePattern(strings.TrimRight(p.Home, "/") + "/")
+		// -A: a path must match every pattern, i.e. lie under Home and contain seed.
+		out, herr := p.runner.Run(ctx, p.Bin, "-i", "-A", "-l", plocateHomeLimit, "--", pattern, home)
+		if herr == nil {
+			paths = parsePlocatePaths(out)
+			capped = len(paths) >= plocateHomeLimitN
+		}
+	}
+	out, err := p.runner.Run(ctx, p.Bin, "-i", "-l", plocateLimit, "--", pattern)
+	if err != nil {
+		return nil, false, err
+	}
+	all := parsePlocatePaths(out)
+	return append(paths, all...), capped || len(all) >= plocateLimitN, nil
+}
+
+// plocatePattern turns a literal into a locate pattern that matches it as a
+// substring. locate treats a pattern without glob metacharacters that way
+// already; one containing '*', '?', '[' or '\\' is instead a glob that must
+// match the whole path, so those are escaped and the result wrapped in '*'.
+func plocatePattern(literal string) string {
+	if !strings.ContainsAny(literal, `*?[\`) {
+		return literal
+	}
+	var sb strings.Builder
+	sb.WriteByte('*')
+	for _, r := range literal {
+		switch r {
+		case '*', '?', '[', '\\':
+			sb.WriteByte('\\')
+		}
+		sb.WriteRune(r)
+	}
+	sb.WriteByte('*')
+	return sb.String()
 }
 
 // parsePlocatePaths reads plocate stdout: one absolute path per line.

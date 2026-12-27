@@ -3,6 +3,8 @@ package index
 import (
 	"context"
 	"errors"
+	"os"
+	"runtime"
 
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/protocol"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/query"
@@ -15,7 +17,7 @@ var ErrNoIndexer = errors.New("no file indexer available")
 // priorityOrder is the canonical backend preference list, most preferred first.
 // Only IDs in this list are eligible for automatic default selection and appear
 // in Infos(); backends with IDs outside this list are stored but never ordered.
-var priorityOrder = []string{"baloo", "tracker", "plocate", "everything", "wsearch", "mediastore"}
+var priorityOrder = []string{"baloo", "tracker", "plocate", "everything", "wsearch", "spotlight", "mediastore"}
 
 // Registry holds the set of known indexer backends, selects the default, and
 // routes Search requests — including regex-mode routing to a regex-capable backend.
@@ -68,16 +70,37 @@ func NewRegistry(indexers []Indexer, preferred string) *Registry {
 }
 
 // Detect is the thin system-wiring constructor. It creates the real backends
-// using the supplied runner and delegates all selection logic to NewRegistry.
-// preferred will later come from companion config; pass "" to use priority order.
+// for the host OS using the supplied runner and delegates all selection logic
+// to NewRegistry. preferred comes from companion config; pass "" to use
+// priority order.
 func Detect(runner Runner, preferred string) *Registry {
-	return NewRegistry([]Indexer{
-		NewBalooIndexer(runner),
-		NewTrackerIndexer(runner),
-		NewPlocateIndexer(runner),
-		NewEverythingIndexer(runner),
-		NewWindowsSearchIndexer(runner),
-	}, preferred)
+	return NewRegistry(backendsFor(runtime.GOOS, runner), preferred)
+}
+
+// backendsFor returns the backends worth probing on goos. Limiting the set per
+// OS keeps a same-named but incompatible tool from being picked up: macOS ships
+// a BSD locate that does not accept plocate's flags, and WSL exposes
+// powershell.exe, whose Windows paths mean nothing to a Linux process.
+func backendsFor(goos string, runner Runner) []Indexer {
+	switch goos {
+	case "darwin":
+		return []Indexer{NewSpotlightIndexer(runner)}
+	case "windows":
+		return []Indexer{
+			NewEverythingIndexer(runner),
+			NewWindowsSearchIndexer(runner),
+		}
+	default: // linux and other Unix-likes
+		plocate := NewPlocateIndexer(runner)
+		if home, err := os.UserHomeDir(); err == nil && home != "/" {
+			plocate.Home = home
+		}
+		return []Indexer{
+			NewBalooIndexer(runner),
+			NewTrackerIndexer(runner),
+			plocate,
+		}
+	}
 }
 
 // Infos returns one IndexerInfo per known backend present in this registry,

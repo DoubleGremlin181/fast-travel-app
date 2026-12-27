@@ -52,6 +52,7 @@ jobs:
             fast-travel-companion-linux-amd64 \
             fast-travel-companion-linux-arm64 \
             fast-travel-companion-windows-amd64.exe \
+            fast-travel-companion-macos-universal \
             > SHA256SUMS
 
       # ── Publish ────────────────────────────────────────────────────────────
@@ -65,4 +66,5 @@ jobs:
             companion/dist/fast-travel-companion-linux-amd64
             companion/dist/fast-travel-companion-linux-arm64
             companion/dist/fast-travel-companion-windows-amd64.exe
+            companion/dist/fast-travel-companion-macos-universal
             companion/dist/SHA256SUMS

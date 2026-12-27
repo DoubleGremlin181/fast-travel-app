@@ -321,4 +321,15 @@ class PipelineTest {
         assertFalse(resp.results.any { it.id == "g4" }, "regex TitleOnly=false: g4 (Finance nowhere) must NOT match")
         assertEquals(3, resp.total, "regex TitleOnly=false: want 3 results (g1, g2, g3), got ${resp.total}: ${resultIds(resp.results)}")
     }
+
+    @Test
+    fun `noise paths – hidden and dependency folders are detected, dot-queries exempt`() {
+        val terms = listOf("report")
+        assertTrue(isNoisePath("/storage/emulated/0/.thumbnails/report.jpg", terms))
+        assertTrue(isNoisePath("/home/u/proj/node_modules/x/report.js", terms))
+        assertTrue(isNoisePath("/home/u/.report", terms))
+        assertFalse(isNoisePath("/storage/emulated/0/Documents/Annual Report.pdf", terms))
+        // A term starting with '.' asks for hidden files.
+        assertFalse(isNoisePath("/home/u/.bashrc", listOf(".bashrc")))
+    }
 }

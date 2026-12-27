@@ -162,6 +162,7 @@ internal fun applyFilters(results: List<FileResult>, f: Filters): List<FileResul
  *     0 = no literal term match → 0
  *   historyBoost = 5 when result.id is in history.
  *   recency = modifiedAt / 2e13  (small tiebreaker in [0, 1) for reasonable timestamps).
+ *   noisePenalty = −15 when the file is in a hidden or dependency folder (see [isNoisePath]).
  */
 internal fun scoreResult(r: FileResult, terms: List<String>, history: List<String>): Double {
     val nameLower = r.name.lowercase(Locale.ROOT)
@@ -185,7 +186,24 @@ internal fun scoreResult(r: FileResult, terms: List<String>, history: List<Strin
     val historyBoost = if (r.id in history) 5.0 else 0.0
     val recency = if (r.modifiedAt != 0L) r.modifiedAt.toDouble() / 2e13 else 0.0
 
-    return nameBucket * 10.0 + historyBoost + recency
+    val penalty = if (isNoisePath(r.path, terms)) 15.0 else 0.0
+
+    return nameBucket * 10.0 + historyBoost + recency - penalty
+}
+
+private val NOISE_DIRS = setOf("node_modules", "__pycache__")
+
+/**
+ * True when [path] lies inside a hidden directory (a segment starting with '.') or a
+ * dependency folder, or is itself a hidden file. A query with a term that starts with
+ * '.' is asking for hidden files, so nothing is penalised.
+ * Mirrors companion/internal/index/pipeline.go isNoisePath.
+ */
+internal fun isNoisePath(path: String, terms: List<String>): Boolean {
+    if (terms.any { it.startsWith(".") }) return false
+    return path.split('/', '\\').any { seg ->
+        seg in NOISE_DIRS || (seg.length > 1 && seg[0] == '.' && seg != "..")
+    }
 }
 
 // ── Sorting ───────────────────────────────────────────────────────────────────

@@ -256,7 +256,12 @@ function buildPairingActions(
   return wrap;
 }
 
-function buildInstallGuide(os: "windows" | "macos" | "linux"): HTMLElement {
+/** Terminal one-liner that un-quarantines, marks executable and runs the macOS companion. */
+export const MACOS_RUN_COMMAND =
+  "f=~/Applications/fast-travel-companion-macos-universal; " +
+  "xattr -d com.apple.quarantine \"$f\" 2>/dev/null; chmod +x \"$f\" && \"$f\"";
+
+export function buildInstallGuide(os: "windows" | "macos" | "linux"): HTMLElement {
   const wrap = el("div", { class: "ls-install-guide" });
   wrap.appendChild(
     el(
@@ -266,37 +271,12 @@ function buildInstallGuide(os: "windows" | "macos" | "linux"): HTMLElement {
     ),
   );
 
-  if (os === "macos") {
-    wrap.appendChild(
-      el(
-        "p",
-        { class: "form-hint", style: "margin-top:8px;" },
-        "macOS support is coming soon. Check the Releases page for updates.",
-      ),
-    );
-    wrap.appendChild(
-      el(
-        "div",
-        { class: "btn-row", style: "margin-top:10px;" },
-        el(
-          "a",
-          {
-            href: RELEASES_URL,
-            target: "_blank",
-            rel: "noopener noreferrer",
-            class: "btn",
-          },
-          "View Releases",
-        ),
-      ),
-    );
-    return wrap;
-  }
-
   const assetName =
     os === "windows"
       ? "fast-travel-companion-windows-amd64.exe"
-      : "fast-travel-companion-linux-amd64";
+      : os === "macos"
+        ? "fast-travel-companion-macos-universal"
+        : "fast-travel-companion-linux-amd64";
 
   const steps = el("ol", { class: "setup-steps" });
 
@@ -323,15 +303,48 @@ function buildInstallGuide(os: "windows" | "macos" | "linux"): HTMLElement {
   li1.appendChild(document.createTextNode("."));
   steps.appendChild(li1);
 
-  steps.appendChild(
-    el(
-      "li",
-      null,
-      os === "windows"
-        ? "Run the .exe — it opens a setup page in your browser and starts listening on 127.0.0.1."
-        : "Make it executable (chmod +x) and run it — it opens a setup page and starts listening on 127.0.0.1.",
-    ),
-  );
+  if (os === "macos") {
+    // The binary is not notarized, so a browser download is quarantined and
+    // not executable. One Terminal line clears both and starts it.
+    const li2 = el("li", null);
+    li2.appendChild(
+      document.createTextNode(
+        "Move it to the Applications folder in your home folder (it starts at login from wherever it runs), then start it from Terminal:",
+      ),
+    );
+    li2.appendChild(
+      el(
+        "pre",
+        { class: "ls-install-cmd" },
+        el("code", null, MACOS_RUN_COMMAND),
+      ),
+    );
+    li2.appendChild(
+      document.createTextNode(
+        "It opens a setup page in your browser and starts listening on 127.0.0.1.",
+      ),
+    );
+    steps.appendChild(li2);
+    steps.appendChild(
+      el(
+        "li",
+        null,
+        "If macOS asks whether the companion may access Desktop, Documents or Downloads, allow it — " +
+          "files in folders it cannot read are left out of results. " +
+          "Search uses Spotlight, so anything excluded from Spotlight is not found.",
+      ),
+    );
+  } else {
+    steps.appendChild(
+      el(
+        "li",
+        null,
+        os === "windows"
+          ? "Run the .exe — it opens a setup page in your browser and starts listening on 127.0.0.1."
+          : "Make it executable (chmod +x) and run it — it opens a setup page and starts listening on 127.0.0.1.",
+      ),
+    );
+  }
 
   steps.appendChild(
     el(
@@ -372,7 +385,7 @@ function buildEnableCard(
         ? "Resolve the keyword conflict above to enable."
         : "Type ‘s <query>’ in the new tab page to search files.";
 
-  const checkbox = el("input", { type: "checkbox", id: "ls-enable" });
+  const checkbox = el("input", { type: "checkbox", id: "ls-enable", class: "toggle-input" });
   checkbox.checked = prefs.enabled && canEnable;
   checkbox.disabled = !canEnable;
 
@@ -474,7 +487,7 @@ function buildDefaultsCard(
       ),
     );
 
-    const contentCheck = el("input", { type: "checkbox", id: "ls-content" });
+    const contentCheck = el("input", { type: "checkbox", id: "ls-content", class: "toggle-input" });
     contentCheck.checked = prefs.filters.content === true;
     contentCheck.addEventListener("change", () => {
       void setLocalSearchPrefs({ filters: { content: contentCheck.checked } });
