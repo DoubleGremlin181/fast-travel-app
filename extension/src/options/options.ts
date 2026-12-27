@@ -11,6 +11,7 @@ import { renderSuggestionsScreen } from "./screens/suggestions.js";
 import { renderAbout } from "./screens/about.js";
 import { renderSearchEngine } from "./screens/search-engine.js";
 import { applyAppearance, getAppearance, subscribe as subscribeAppearance } from "../ui/appearance.js";
+import { renderLocalSearch } from "./screens/local-search.js";
 
 defineRoutes([
   { pattern: /^#\/appearance$/, render: (main) => renderAppearance(main) },
@@ -32,6 +33,7 @@ defineRoutes([
   { pattern: /^#\/history$/, render: (main) => renderHistory(main) },
   { pattern: /^#\/suggestions$/, render: (main) => renderSuggestionsScreen(main) },
   { pattern: /^#\/search-engine$/, render: (main) => renderSearchEngine(main) },
+  { pattern: /^#\/local-search$/, render: (main) => renderLocalSearch(main) },
   { pattern: /^#\/about$/, render: (main) => renderAbout(main) },
 ]);
 

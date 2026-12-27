@@ -37,6 +37,19 @@ class ThemePreferences(private val prefs: SharedPreferences) {
         const val KEY_INSTALLED_APPS_ENABLED = "installed_apps_enabled"
         const val KEY_THEMED_ICON_ENABLED = "themed_icon_enabled"
         private const val KEY_WIDGET_REFRESHED_VERSION = "widget_refreshed_version"
+        const val KEY_LOCAL_SEARCH_ENABLED = "local_search_enabled"
+        private const val KEY_LOCAL_SEARCH_QUERY_MODE = "local_search_query_mode"
+        private const val KEY_LOCAL_SEARCH_SORT_FIELD = "local_search_sort_field"
+        private const val KEY_LOCAL_SEARCH_SORT_DIR = "local_search_sort_dir"
+        private const val KEY_LOCAL_SEARCH_VIEW = "local_search_view"
+        private const val KEY_LOCAL_SEARCH_FILTER_TYPES = "local_search_filter_types"
+        private const val KEY_LOCAL_SEARCH_FILTER_DATE_PRESET = "local_search_filter_date_preset"
+        private const val KEY_LOCAL_SEARCH_FILTER_PATH_PREFIX = "local_search_filter_path_prefix"
+        private const val KEY_LOCAL_SEARCH_FILTER_TITLE_ONLY = "local_search_filter_title_only"
+        private const val KEY_LOCAL_SEARCH_CASE_SENSITIVE = "local_search_case_sensitive"
+        private const val KEY_LOCAL_SEARCH_EXACT_PHRASE = "local_search_exact_phrase"
+        private const val KEY_RECENTLY_OPENED = "local_search_recently_opened"
+        private const val RECENTLY_OPENED_MAX = 50
         const val DEFAULT_AUTO_IGNORE_THRESHOLD = 3
         const val AUTO_IGNORE_THRESHOLD_MIN = 1
         const val AUTO_IGNORE_THRESHOLD_MAX = 20
@@ -111,6 +124,95 @@ class ThemePreferences(private val prefs: SharedPreferences) {
     var widgetRefreshedForVersion: Int
         get() = prefs.getInt(KEY_WIDGET_REFRESHED_VERSION, -1)
         set(value) { prefs.edit().putInt(KEY_WIDGET_REFRESHED_VERSION, value).apply() }
+
+    /** When on, the 's' keyword intercepts searches for on-device file search. Off by default. */
+    var localSearchEnabled: Boolean
+        get() = prefs.getBoolean(KEY_LOCAL_SEARCH_ENABLED, false)
+        set(value) { prefs.edit().putBoolean(KEY_LOCAL_SEARCH_ENABLED, value).apply() }
+
+    /** Default query mode for local file search. One of "simple", "wildcard", "regex". */
+    var localSearchQueryMode: String
+        get() = prefs.getString(KEY_LOCAL_SEARCH_QUERY_MODE, "simple") ?: "simple"
+        set(value) { prefs.edit().putString(KEY_LOCAL_SEARCH_QUERY_MODE, value).apply() }
+
+    /** Default sort field for local file search. Empty string defaults to "relevance" in the pipeline. */
+    var localSearchSortField: String
+        get() = prefs.getString(KEY_LOCAL_SEARCH_SORT_FIELD, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_LOCAL_SEARCH_SORT_FIELD, value).apply() }
+
+    /** Default sort direction for local file search. Empty string defaults to "desc" in the pipeline. */
+    var localSearchSortDir: String
+        get() = prefs.getString(KEY_LOCAL_SEARCH_SORT_DIR, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_LOCAL_SEARCH_SORT_DIR, value).apply() }
+
+    /** Preferred results layout: "list" (default) or "grid". View-only — does not trigger re-search. */
+    var localSearchView: String
+        get() = prefs.getString(KEY_LOCAL_SEARCH_VIEW, "list") ?: "list"
+        set(value) { prefs.edit().putString(KEY_LOCAL_SEARCH_VIEW, value).apply() }
+
+    /** Active file-type filter strings (e.g. ["image","video"]). Empty means no filter. */
+    var localSearchFilterTypes: List<String>
+        get() {
+            val json = prefs.getString(KEY_LOCAL_SEARCH_FILTER_TYPES, null) ?: return emptyList()
+            return try {
+                val arr = org.json.JSONArray(json)
+                (0 until arr.length()).map { arr.getString(it) }
+            } catch (_: Exception) { emptyList() }
+        }
+        set(value) {
+            prefs.edit().putString(KEY_LOCAL_SEARCH_FILTER_TYPES, org.json.JSONArray(value).toString()).apply()
+        }
+
+    /** Active date preset: "any" (default), "week", "month", or "year". */
+    var localSearchFilterDatePreset: String
+        get() = prefs.getString(KEY_LOCAL_SEARCH_FILTER_DATE_PRESET, "any") ?: "any"
+        set(value) { prefs.edit().putString(KEY_LOCAL_SEARCH_FILTER_DATE_PRESET, value).apply() }
+
+    /** Path prefix filter string. Empty string means no filter. */
+    var localSearchFilterPathPrefix: String
+        get() = prefs.getString(KEY_LOCAL_SEARCH_FILTER_PATH_PREFIX, "") ?: ""
+        set(value) { prefs.edit().putString(KEY_LOCAL_SEARCH_FILTER_PATH_PREFIX, value).apply() }
+
+    /** When true, only match the file name/title (not path content). Default false. */
+    var localSearchFilterTitleOnly: Boolean
+        get() = prefs.getBoolean(KEY_LOCAL_SEARCH_FILTER_TITLE_ONLY, false)
+        set(value) { prefs.edit().putBoolean(KEY_LOCAL_SEARCH_FILTER_TITLE_ONLY, value).apply() }
+
+    /** When true, term/phrase comparisons are case-sensitive; regex is unaffected. Default false. */
+    var localSearchCaseSensitive: Boolean
+        get() = prefs.getBoolean(KEY_LOCAL_SEARCH_CASE_SENSITIVE, false)
+        set(value) { prefs.edit().putBoolean(KEY_LOCAL_SEARCH_CASE_SENSITIVE, value).apply() }
+
+    /** When true and queryMode != regex, the whole query is matched as one ordered phrase. Default false. */
+    var localSearchExactPhrase: Boolean
+        get() = prefs.getBoolean(KEY_LOCAL_SEARCH_EXACT_PHRASE, false)
+        set(value) { prefs.edit().putBoolean(KEY_LOCAL_SEARCH_EXACT_PHRASE, value).apply() }
+
+    /**
+     * Ordered list of recently-opened local-file ids (paths), most-recent first.
+     * Capped at [RECENTLY_OPENED_MAX]. Used as the `history` param in [SearchRequest]
+     * to boost recently-opened files in scoring.
+     */
+    val recentlyOpened: List<String>
+        get() {
+            val json = prefs.getString(KEY_RECENTLY_OPENED, null) ?: return emptyList()
+            return try {
+                val arr = org.json.JSONArray(json)
+                (0 until arr.length()).map { arr.getString(it) }
+            } catch (_: Exception) { emptyList() }
+        }
+
+    /**
+     * Records [id] as the most-recently-opened file. Deduplicates (moves to front on
+     * re-open) and caps the list at [RECENTLY_OPENED_MAX].
+     */
+    fun addRecentlyOpened(id: String) {
+        val current = recentlyOpened.toMutableList()
+        current.remove(id)
+        current.add(0, id)
+        val trimmed = current.take(RECENTLY_OPENED_MAX)
+        prefs.edit().putString(KEY_RECENTLY_OPENED, org.json.JSONArray(trimmed).toString()).apply()
+    }
 
     var shortcutRows: Int
         get() = prefs.getInt(KEY_SHORTCUT_ROWS, 2)

@@ -17,6 +17,19 @@ fast-travel-app/
 │       ├── main/       # Application source
 │       ├── test/       # JUnit5 unit tests
 │       └── androidTest/# Compose instrumented tests
+├── companion/          # Go desktop companion daemon (localhost HTTP, OS indexer backends, pairing)
+│   ├── cmd/
+│   │   └── fast-travel-companion/ # main entrypoint
+│   ├── internal/
+│   │   ├── autostart/  # XDG autostart install/uninstall
+│   │   ├── config/     # companion-local JSON config (port, preferred indexer, allowed origins)
+│   │   ├── index/      # Baloo/Tracker/plocate backends + Registry
+│   │   ├── pairing/    # bearer-token security, pairing window
+│   │   ├── protocol/   # wire types (PingResponse, SearchRequest, …)
+│   │   ├── query/      # query parser (simple, glob, regex modes)
+│   │   └── server/     # loopback HTTP server + XDG opener
+│   └── scripts/
+│       └── build.sh    # cross-compile to companion/dist/ (linux-amd64, linux-arm64, windows-amd64)
 ├── shared/
 │   ├── config/         # default-config.json + config.schema.json
 │   └── test-fixtures/  # JSON fixtures shared by extension and Android tests
@@ -43,6 +56,12 @@ cd android && ./gradlew assembleDebug   # Debug APK
 cd android && ./gradlew bundleRelease   # Release AAB (requires signing env vars)
 ```
 
+### Companion (Go daemon)
+```bash
+companion/scripts/build.sh             # Cross-compile → companion/dist/ (linux-amd64, linux-arm64, windows-amd64.exe)
+companion/scripts/build.sh 1.2.3       # Pin a specific version string
+```
+
 ## Running Tests
 
 ### Extension unit tests
@@ -63,6 +82,11 @@ cd android && ./gradlew test
 ### Android instrumented tests (needs device or emulator)
 ```bash
 cd android && ./gradlew connectedAndroidTest
+```
+
+### Companion unit tests
+```bash
+cd companion && go test ./...
 ```
 
 ### Config validation
@@ -87,6 +111,17 @@ Releases are fully automated via GitHub Actions. After merging to `main`:
    which is Chrome's only distribution channel — see issue #36) to a GitHub Release
 
 Do NOT manually edit version numbers in source files.
+
+### Companion releases
+
+The companion daemon versions **independently** of the extension/Android app and is **not** included in the main Release workflow. It is built and published by `.github/workflows/companion-release.yml` via two triggers:
+
+- **Manual:** Actions → Companion Release → Run workflow → enter a version (e.g. `1.0.0`).
+- **Tag push:** push a `companion-v*` tag (e.g. `git tag companion-v1.0.0 && git push --tags`); the workflow derives the version from the tag.
+
+Both paths cross-compile all targets on a single `ubuntu-latest` runner (`linux-amd64`, `linux-arm64`, `windows-amd64.exe`), generate a `SHA256SUMS` file, and publish a GitHub Release with all four files attached. Uses only `GITHUB_TOKEN` — no additional secrets required.
+
+Distribution is **GitHub Releases only** (no store submission). AppImage packaging is a future enhancement.
 
 ## CI Secrets (for maintainers)
 

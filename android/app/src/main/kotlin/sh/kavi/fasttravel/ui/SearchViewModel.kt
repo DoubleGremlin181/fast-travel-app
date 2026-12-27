@@ -31,6 +31,19 @@ import sh.kavi.fasttravel.data.LocalIgnoreStore
 import sh.kavi.fasttravel.data.SearchHistory
 import sh.kavi.fasttravel.data.ThemePreferences
 import kotlinx.coroutines.CoroutineDispatcher
+import sh.kavi.fasttravel.data.withIgnoreAdded
+import sh.kavi.fasttravel.localsearch.buildLocalSearchRequest
+import sh.kavi.fasttravel.localsearch.datePresetToRange
+import sh.kavi.fasttravel.localsearch.hasMore
+import sh.kavi.fasttravel.localsearch.nextPage
+import sh.kavi.fasttravel.localsearch.shouldInterceptLocalSearch
+import sh.kavi.fasttravel.localsearch.toggleType
+import sh.kavi.fasttravel.localsearch.index.DateRange
+import sh.kavi.fasttravel.localsearch.index.FileResult
+import sh.kavi.fasttravel.localsearch.index.FileType
+import sh.kavi.fasttravel.localsearch.index.MediaStoreSearcher
+import sh.kavi.fasttravel.localsearch.index.hasLocalSearchPermission
+import sh.kavi.fasttravel.localsearch.settings.configHasSTrigger
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -48,7 +61,37 @@ sealed class SearchState {
     data object Idle : SearchState()
     data class TypoSuggestion(val typo: ParseOutput.TypoResult) : SearchState()
     data class Navigate(val url: String) : SearchState()
+    data class LocalSearchResults(
+        val query: String,
+        val results: List<FileResult> = emptyList(),
+        val total: Int = 0,
+        val isLoading: Boolean = true,
+        val isLoadingMore: Boolean = false,
+        val currentPage: Int = 0,
+        val error: String? = null,
+        val needsPermission: Boolean = false,
+        /** True when the MediaStore candidate set was capped — total is a lower bound. */
+        val degraded: Boolean = false,
+    ) : SearchState()
 }
+
+/**
+ * Immutable snapshot of all toolbar control states for the local-search results screen.
+ * Kept separate from [SearchState.LocalSearchResults] so the view toggle can update without
+ * triggering a re-search (re-renders current results in the chosen layout only).
+ */
+data class LocalSearchToolbarState(
+    val queryMode: String = "simple",
+    val sortField: String = "",
+    val sortDir: String = "",
+    val view: String = "list",
+    val filterTypes: List<String> = emptyList(),
+    val filterDatePreset: String = "any",
+    val filterPathPrefix: String = "",
+    val filterTitleOnly: Boolean = false,
+    val caseSensitive: Boolean = false,
+    val exactPhrase: Boolean = false,
+)
 
 class SearchViewModel @JvmOverloads constructor(
     application: Application,
@@ -76,11 +119,16 @@ class SearchViewModel @JvmOverloads constructor(
     private val _searchState = MutableStateFlow<SearchState>(SearchState.Idle)
     val searchState: StateFlow<SearchState> = _searchState.asStateFlow()
 
+    private val _localSearchToolbarState = MutableStateFlow(LocalSearchToolbarState())
+    val localSearchToolbarState: StateFlow<LocalSearchToolbarState> = _localSearchToolbarState.asStateFlow()
+
     private var config: FastTravelConfig? = null
     private var suggestionJob: Job? = null
     private var installedAppsJob: Job? = null
     private var chipJob: Job? = null
     private var luckyJob: Job? = null
+    private var localSearchJob: Job? = null
+    private var lastLocalSearchQuery: String = ""
 
     private val _chipItems = MutableStateFlow<List<ChipItem>>(emptyList())
     val chipItems: StateFlow<List<ChipItem>> = _chipItems.asStateFlow()
@@ -118,6 +166,22 @@ class SearchViewModel @JvmOverloads constructor(
     private val localIgnoreStore = LocalIgnoreStore(application)
 
     init {
+        // Load persisted toolbar state so controls reflect saved prefs on open.
+        // Bug B: remap stored "created" sort to "" (relevance) — created sort is removed.
+        val storedSortField = themePrefs.localSearchSortField.let { if (it == "created") "" else it }
+        _localSearchToolbarState.value = LocalSearchToolbarState(
+            queryMode = themePrefs.localSearchQueryMode,
+            sortField = storedSortField,
+            sortDir = themePrefs.localSearchSortDir,
+            view = themePrefs.localSearchView,
+            filterTypes = themePrefs.localSearchFilterTypes,
+            filterDatePreset = themePrefs.localSearchFilterDatePreset,
+            filterPathPrefix = themePrefs.localSearchFilterPathPrefix,
+            filterTitleOnly = themePrefs.localSearchFilterTitleOnly,
+            caseSensitive = themePrefs.localSearchCaseSensitive,
+            exactPhrase = themePrefs.localSearchExactPhrase,
+        )
+
         themePrefs.registerListener(prefsListener)
 
         // Keep the main thread free during launch. viewModelScope is
@@ -402,6 +466,7 @@ class SearchViewModel @JvmOverloads constructor(
     fun onQueryChanged(newQuery: String) {
         _query.value = newQuery
         _searchState.value = SearchState.Idle
+        localSearchJob?.cancel()
 
         val cfg = config
         // When user commits to a command ("trigger "), stale Google suggestions from
@@ -507,6 +572,20 @@ class SearchViewModel @JvmOverloads constructor(
         val cfg = config ?: return
         _suggestions.value = emptyList()
 
+        // ── Local search intercept ────────────────────────────────────────────
+        // Must run BEFORE CommandParser so "s <query>" never reaches typo-detection.
+        // configHasSTrigger is checked here (independent of localSearchEnabled) so
+        // the guard is correct even when the pref was set before a config collision.
+        val intercept = shouldInterceptLocalSearch(
+            input = searchQuery,
+            enabled = themePrefs.localSearchEnabled,
+            configHasS = configHasSTrigger(cfg),
+        )
+        if (intercept.intercept) {
+            handleLocalSearch(intercept.query)
+            return
+        }
+
         val input = ParseInput(
             rawQuery = searchQuery,
             device = DeviceType.Android,
@@ -555,6 +634,233 @@ class SearchViewModel @JvmOverloads constructor(
             val url = withContext(io) { resolveLuckyUrl(lucky.url) }
             _searchState.value = SearchState.Navigate(url)
         }
+    }
+
+    /**
+     * Runs a local-file search for [query] and emits [SearchState.LocalSearchResults].
+     *
+     * When [page] is 0 the results list resets (new search / filter change).
+     * When [page] > 0 the new results are appended to the existing list (load-more).
+     *
+     * Permission is checked independently here — [themePrefs.localSearchEnabled] is
+     * necessary but not sufficient (the pref is not cleared on permission revocation).
+     */
+    private fun handleLocalSearch(query: String, page: Int = 0) {
+        lastLocalSearchQuery = query
+
+        // Blank query (bare "s") — show the results screen without running a search.
+        if (query.isBlank()) {
+            _searchState.value = SearchState.LocalSearchResults(
+                query = query,
+                isLoading = false,
+            )
+            return
+        }
+
+        // Independent permission check — do NOT attempt the search without it.
+        if (!hasLocalSearchPermission(getApplication())) {
+            _searchState.value = SearchState.LocalSearchResults(
+                query = query,
+                isLoading = false,
+                needsPermission = true,
+            )
+            return
+        }
+
+        // Capture existing results before the coroutine (for append in load-more).
+        val existingResults = if (page > 0) {
+            (_searchState.value as? SearchState.LocalSearchResults)?.results ?: emptyList()
+        } else {
+            emptyList()
+        }
+
+        if (page == 0) {
+            _searchState.value = SearchState.LocalSearchResults(query = query, isLoading = true)
+        } else {
+            _searchState.value = (_searchState.value as? SearchState.LocalSearchResults)
+                ?.copy(isLoadingMore = true)
+                ?: SearchState.LocalSearchResults(query = query, isLoading = true)
+        }
+
+        localSearchJob?.cancel()
+        localSearchJob = viewModelScope.launch {
+            try {
+                val types = themePrefs.localSearchFilterTypes.mapNotNull { s ->
+                    runCatching { FileType.fromString(s) }.getOrNull()
+                }
+                val modifiedRange: DateRange? = datePresetToRange(
+                    themePrefs.localSearchFilterDatePreset,
+                    System.currentTimeMillis(),
+                )
+                val req = buildLocalSearchRequest(
+                    query = query,
+                    queryMode = themePrefs.localSearchQueryMode,
+                    sortField = themePrefs.localSearchSortField,
+                    sortDir = themePrefs.localSearchSortDir,
+                    history = themePrefs.recentlyOpened,
+                    types = types,
+                    modifiedRange = modifiedRange,
+                    pathPrefix = themePrefs.localSearchFilterPathPrefix,
+                    titleOnly = themePrefs.localSearchFilterTitleOnly,
+                    page = page,
+                    caseSensitive = themePrefs.localSearchCaseSensitive,
+                    exactPhrase = themePrefs.localSearchExactPhrase,
+                )
+                val result = withContext(Dispatchers.IO) {
+                    MediaStoreSearcher(getApplication<Application>().contentResolver).search(req)
+                }
+                _searchState.value = SearchState.LocalSearchResults(
+                    query = query,
+                    results = existingResults + result.results,
+                    total = result.total,
+                    isLoading = false,
+                    isLoadingMore = false,
+                    currentPage = page,
+                    degraded = result.degraded,
+                )
+            } catch (e: Exception) {
+                val prev = _searchState.value as? SearchState.LocalSearchResults
+                _searchState.value = if (prev != null) {
+                    prev.copy(isLoading = false, isLoadingMore = false, error = e.message ?: "Search failed")
+                } else {
+                    SearchState.LocalSearchResults(
+                        query = query,
+                        isLoading = false,
+                        error = e.message ?: "Search failed",
+                    )
+                }
+            }
+        }
+    }
+
+    /** Dismiss the local-search results screen and return to [SearchState.Idle]. */
+    fun dismissLocalSearch() {
+        localSearchJob?.cancel()
+        if (_searchState.value is SearchState.LocalSearchResults) {
+            _searchState.value = SearchState.Idle
+        }
+    }
+
+    /** Re-run the last local search (e.g. after a permission grant). */
+    fun retryLocalSearch() {
+        handleLocalSearch(lastLocalSearchQuery)
+    }
+
+    /**
+     * Fetches the next page of results for the current query and appends them.
+     * No-op when already loading or when all results are loaded.
+     */
+    fun loadMoreLocalSearch() {
+        val state = _searchState.value as? SearchState.LocalSearchResults ?: return
+        if (state.isLoading || state.isLoadingMore) return
+        if (!hasMore(state.results.size, state.total)) return
+        handleLocalSearch(lastLocalSearchQuery, page = nextPage(state.currentPage))
+    }
+
+    // ── Toolbar control functions ────────────────────────────────────────────
+
+    /** Changes query mode, persists the pref, and re-runs the search from page 0. */
+    fun setLocalSearchQueryMode(mode: String) {
+        themePrefs.localSearchQueryMode = mode
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(queryMode = mode)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /** Changes sort field, persists the pref, and re-runs the search from page 0. */
+    fun setLocalSearchSortField(field: String) {
+        themePrefs.localSearchSortField = field
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(sortField = field)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /** Toggles sort direction (asc ↔ desc), persists the pref, and re-runs the search from page 0. */
+    fun toggleLocalSearchSortDir() {
+        val next = if (themePrefs.localSearchSortDir == "asc") "" else "asc"
+        themePrefs.localSearchSortDir = next
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(sortDir = next)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /**
+     * Changes the view layout (list/grid), persists the pref.
+     * Does NOT re-run the search — re-renders current results in the new layout only.
+     */
+    fun setLocalSearchView(view: String) {
+        themePrefs.localSearchView = view
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(view = view)
+    }
+
+    /** Toggles a file-type filter string, persists, and re-runs the search from page 0. */
+    fun toggleLocalSearchFilterType(type: String) {
+        val new = toggleType(themePrefs.localSearchFilterTypes, type)
+        themePrefs.localSearchFilterTypes = new
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(filterTypes = new)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /** Sets the date-modified preset filter, persists, and re-runs the search from page 0. */
+    fun setLocalSearchFilterDatePreset(preset: String) {
+        themePrefs.localSearchFilterDatePreset = preset
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(filterDatePreset = preset)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /** Sets the path-prefix filter, persists, and re-runs the search from page 0. */
+    fun setLocalSearchFilterPathPrefix(prefix: String) {
+        themePrefs.localSearchFilterPathPrefix = prefix
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(filterPathPrefix = prefix)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /** Toggles the title-only filter, persists, and re-runs the search from page 0. */
+    fun setLocalSearchFilterTitleOnly(titleOnly: Boolean) {
+        themePrefs.localSearchFilterTitleOnly = titleOnly
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(filterTitleOnly = titleOnly)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /** Clears all filter prefs, resets toolbar filter state, and re-runs the search from page 0. */
+    fun clearLocalSearchFilters() {
+        themePrefs.localSearchFilterTypes = emptyList()
+        themePrefs.localSearchFilterDatePreset = "any"
+        themePrefs.localSearchFilterPathPrefix = ""
+        themePrefs.localSearchFilterTitleOnly = false
+        themePrefs.localSearchCaseSensitive = false
+        themePrefs.localSearchExactPhrase = false
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(
+            filterTypes = emptyList(),
+            filterDatePreset = "any",
+            filterPathPrefix = "",
+            filterTitleOnly = false,
+            caseSensitive = false,
+            exactPhrase = false,
+        )
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /** Toggles case-sensitive matching, persists the pref, and re-runs the search from page 0. */
+    fun setLocalSearchCaseSensitive(value: Boolean) {
+        themePrefs.localSearchCaseSensitive = value
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(caseSensitive = value)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /**
+     * Toggles exact-phrase matching, persists the pref, and re-runs the search from page 0.
+     * Has no effect in regex mode (the pipeline ignores exactPhrase for regex queries).
+     */
+    fun setLocalSearchExactPhrase(value: Boolean) {
+        themePrefs.localSearchExactPhrase = value
+        _localSearchToolbarState.value = _localSearchToolbarState.value.copy(exactPhrase = value)
+        handleLocalSearch(lastLocalSearchQuery, page = 0)
+    }
+
+    /**
+     * Records a file open so it scores higher on subsequent local searches.
+     * Called from the UI after a successful [Intent.ACTION_VIEW] launch.
+     */
+    fun recordFileOpen(fileId: String) {
+        themePrefs.addRecentlyOpened(fileId)
     }
 
     fun acceptTypo() {
