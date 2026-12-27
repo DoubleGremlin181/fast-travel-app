@@ -2,7 +2,7 @@
 
 **Supercharge your search bar.** Turn your search bar into a command line for the web. Define short triggers and jump straight to the sites and searches you use most — available as a browser extension for Chrome and Firefox, and as a native Android app.
 
-> **This is the v2 successor to [fast-travel](https://github.com/DoubleGremlin181/fast-travel).** The original self-hosted static page (v1) remains fully functional and available.
+> **This is the v2 successor to [fast-travel](https://github.com/DoubleGremlin181/fast-travel).** The original self-hosted static page (v1) remains fully functional and available, and now shares this project's config format, default commands and look.
 
 ## What you can do
 
@@ -17,8 +17,8 @@ Instead of bookmarks, history, and half-remembered URLs, type a short command an
 | `yt lofi beats` | a YouTube search |
 | `gh fast-travel` | a GitHub search |
 | `w black holes` | a Wikipedia article search |
-| `apps balatro` | the app on the right store for your device |
-| `maps coffee` | nearby coffee on Google Maps |
+| `ap balatro` | the app on the right store for your device |
+| `mp coffee` | nearby coffee on Google Maps |
 | `hn` | Hacker News |
 
 Every command is yours to configure — change the triggers, point them anywhere, or add your own.
@@ -29,7 +29,7 @@ Every command is yours to configure — change the triggers, point them anywhere
 - **Inline suggestions** — autocomplete as you type, per command, from the search engines you choose.
 - **"I'm feeling lucky"** — Ctrl/Cmd+Enter jumps straight to the first result via the `defaultLuckyUrl` config field (browser extension, and Android with a hardware keyboard).
 - **Bring your own config** — keep your commands in a JSON file you host yourself and sync the same setup across every device and browser, or use the built-in defaults and edit them in-app.
-- **Device-aware routing** — one command can resolve to the right destination per device (e.g. `apps` opens Steam on desktop, the Play Store on Android).
+- **Device-aware routing** — one command can resolve to the right destination per device (e.g. `ap` opens Steam on desktop, the Play Store on Android).
 - **Groups & themes** — organize and personalize your command set, with light/dark modes and multiple styles.
 - **Browser extension** — a fast, focused new tab page plus address-bar integration.
 - **Android app** — a home-screen widget and the ability to launch installed apps straight from search.
@@ -81,14 +81,17 @@ Every release also ships installable artifacts on the
 | | v1 (`fast-travel`) | v2 (`fast-travel-app`) |
 |---|---|---|
 | Architecture | Self-hosted static page | Browser extension + Android app |
-| Installation | Fork → deploy → set as search engine URL | Install from Chrome/Firefox store or Google Play |
+| Installation | Fork → deploy → set as search engine URL | Install from Firefox Add-ons, Google Play, or GitHub Releases (Chrome) |
 | Hosting required | Yes (GitHub Pages or own server) | No |
 | Platform support | Any browser with custom search engine support | Chrome, Firefox, Android only |
-| Config | Edit `config.json` in your fork | Remote URL sync or local in-app editing |
-| Search suggestions | Google only; browser/OS dependent | All platforms; site-specific suggestions per command |
+| Config | Same format: `config.json` in your fork, a config URL, or a copy edited as JSON in the page | Remote URL sync or local in-app editing with a visual editor |
+| Search suggestions | In the page, for engines that let a web page read them (Google, YouTube, Wikipedia; others fall back to the default engine's) | All platforms; site-specific suggestions per command, plus the address bar |
+| Device integration | None (a web page) | New tab page, address-bar keyword, Android widget, installed-app launching, browser-history suggestions |
+
+Both read the same config format and ship the same default commands (v1 imports them from `shared/` here every week), so one hosted JSON file can drive all of them.
 
 **Choose v1** if you prefer no browser extension, need any-browser support, or want a fully self-hosted solution.  
-**Choose v2** if you want a native Android app, one-click install, or cross-device config sync via URL.
+**Choose v2** if you want a native Android app, one-click install, or address-bar and device integration.
 
 ## Quick Start
 
