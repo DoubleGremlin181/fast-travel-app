@@ -304,3 +304,26 @@ func TestRegistry_SpotlightIsListedAndSelected(t *testing.T) {
 		t.Errorf("Infos()=%+v want spotlight listed", infos)
 	}
 }
+
+// macOS hands back decomposed names; results must be precomposed so a query
+// typed in the browser matches them. (The NFC path is created here because the
+// test filesystem, unlike APFS, treats the two forms as different files.)
+func TestSpotlight_PathsAreNormalizedToNFC(t *testing.T) {
+	dir := t.TempDir()
+	nfc := filepath.Join(dir, "r\u00e9sum\u00e9.pdf")
+	nfd := filepath.Join(dir, "re\u0301sume\u0301.pdf")
+	writeTestFile(t, nfc)
+
+	fr := &fakeRunner{stdouts: []string{nulJoin(nfd)}}
+	ast := mustParse(t, "r\u00e9sum\u00e9", query.ModeSimple)
+	got, _, err := newSpotlight(fr).Query(context.Background(), ast, query.ModeSimple, protocol.SearchRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Name != "r\u00e9sum\u00e9.pdf" {
+		t.Fatalf("results=%+v want the NFC name", got)
+	}
+	if !index.Matches(got[0], ast, query.ModeSimple, false) {
+		t.Error("an NFC query must match the normalized name")
+	}
+}

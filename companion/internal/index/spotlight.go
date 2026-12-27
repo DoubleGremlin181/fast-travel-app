@@ -6,6 +6,8 @@ import (
 	"os"
 	"strings"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/protocol"
 	"github.com/DoubleGremlin181/fast-travel-app/companion/internal/query"
 )
@@ -181,11 +183,17 @@ func (s *SpotlightIndexer) run(ctx context.Context, seed, onlyIn string) ([]stri
 }
 
 // parseNULPaths splits mdfind -0 output into paths, dropping empty records.
+//
+// Paths are converted to NFC. macOS often stores names decomposed ("e" plus a
+// combining accent) while a query typed in the browser is precomposed, so
+// without this the pipeline matcher would reject accented names that Spotlight
+// itself matched. APFS and HFS+ resolve either form to the same file, so the
+// NFC path still stats and opens.
 func parseNULPaths(out []byte) []string {
 	var paths []string
 	for _, rec := range bytes.Split(out, []byte{0}) {
 		if len(rec) > 0 {
-			paths = append(paths, string(rec))
+			paths = append(paths, norm.NFC.String(string(rec)))
 		}
 	}
 	return paths
