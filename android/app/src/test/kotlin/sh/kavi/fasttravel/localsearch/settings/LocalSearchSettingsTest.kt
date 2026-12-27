@@ -1,5 +1,9 @@
 package sh.kavi.fasttravel.localsearch.settings
 
+import sh.kavi.fasttravel.localsearch.index.hasAllFilesSetting
+import sh.kavi.fasttravel.localsearch.index.storageAccess
+import sh.kavi.fasttravel.localsearch.index.StorageAccess
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -119,5 +123,22 @@ class LocalSearchSettingsTest {
             ignoreList = emptyList(),
         )
         assertTrue(configHasSTrigger(config))
+    }
+
+    @Test
+    fun `storageAccess - all files needs the separate setting on Android 11+`() {
+        // Android 11+ (API 30+): the runtime permission alone reveals only media.
+        assertEquals(StorageAccess.MEDIA_ONLY, storageAccess(sdkInt = 34, runtimeGranted = true, allFilesGranted = false))
+        assertEquals(StorageAccess.ALL_FILES, storageAccess(sdkInt = 34, runtimeGranted = false, allFilesGranted = true))
+        assertEquals(StorageAccess.ALL_FILES, storageAccess(sdkInt = 30, runtimeGranted = true, allFilesGranted = true))
+        assertEquals(StorageAccess.NONE, storageAccess(sdkInt = 33, runtimeGranted = false, allFilesGranted = false))
+    }
+
+    @Test
+    fun `storageAccess - before Android 11 the storage permission covers every file`() {
+        assertEquals(StorageAccess.ALL_FILES, storageAccess(sdkInt = 29, runtimeGranted = true, allFilesGranted = false))
+        assertEquals(StorageAccess.NONE, storageAccess(sdkInt = 29, runtimeGranted = false, allFilesGranted = true))
+        assertFalse(hasAllFilesSetting(29))
+        assertTrue(hasAllFilesSetting(30))
     }
 }

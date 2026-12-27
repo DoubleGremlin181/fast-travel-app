@@ -57,6 +57,9 @@ import org.json.JSONArray
 // Mirrors the scheme guard in newtab.ts's handleLuckySearch.
 private val LUCKY_URL_SCHEME_RE = Regex("^https?:", RegexOption.IGNORE_CASE)
 
+/** Pause after the last keystroke before a local file search runs. */
+private const val LOCAL_SEARCH_TYPE_AHEAD_MS = 250L
+
 sealed class SearchState {
     data object Idle : SearchState()
     data class TypoSuggestion(val typo: ParseOutput.TypoResult) : SearchState()
@@ -128,6 +131,7 @@ class SearchViewModel @JvmOverloads constructor(
     private var chipJob: Job? = null
     private var luckyJob: Job? = null
     private var localSearchJob: Job? = null
+    private var localSearchTypeAheadJob: Job? = null
     private var lastLocalSearchQuery: String = ""
 
     private val _chipItems = MutableStateFlow<List<ChipItem>>(emptyList())
@@ -465,10 +469,32 @@ class SearchViewModel @JvmOverloads constructor(
 
     fun onQueryChanged(newQuery: String) {
         _query.value = newQuery
-        _searchState.value = SearchState.Idle
         localSearchJob?.cancel()
+        localSearchTypeAheadJob?.cancel()
 
         val cfg = config
+
+        // Local file search runs as you type: once the text is "s <something>",
+        // results follow the query after a short pause, and the results already
+        // on screen stay there meanwhile instead of flashing back to the launcher.
+        val typeAhead = cfg?.let {
+            shouldInterceptLocalSearch(
+                input = newQuery,
+                enabled = themePrefs.localSearchEnabled,
+                configHasS = configHasSTrigger(it),
+            )
+        }
+        if (typeAhead != null && typeAhead.intercept && typeAhead.query.isNotBlank()) {
+            _suggestions.value = emptyList()
+            _installedApps.value = emptyList()
+            installedAppsJob?.cancel()
+            localSearchTypeAheadJob = viewModelScope.launch {
+                delay(LOCAL_SEARCH_TYPE_AHEAD_MS)
+                handleLocalSearch(typeAhead.query)
+            }
+            return
+        }
+        _searchState.value = SearchState.Idle
         // When user commits to a command ("trigger "), stale Google suggestions from
         // the prefix-matching phase must clear immediately — otherwise the 200ms
         // debounce leaves results like "gdrive, gdc" on screen after "gd " is typed.

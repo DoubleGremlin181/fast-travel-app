@@ -1,8 +1,12 @@
 package sh.kavi.fasttravel.localsearch.index
 
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.os.Environment
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 
 // Permission string constants declared as literals so [requiredPermissions] has
@@ -14,12 +18,46 @@ private const val PERM_MEDIA_AUDIO  = "android.permission.READ_MEDIA_AUDIO"
 private const val PERM_STORAGE      = "android.permission.READ_EXTERNAL_STORAGE"
 
 /**
- * Returns the permissions required for local-file search at the given [sdkInt].
+ * How much of shared storage local search can see.
+ *
+ *  - [ALL_FILES]: every file and folder in shared storage.
+ *  - [MEDIA_ONLY]: photos, videos and audio — what the media permissions expose
+ *    on Android 11 and later.
+ *  - [NONE]: nothing granted.
+ */
+enum class StorageAccess { NONE, MEDIA_ONLY, ALL_FILES }
+
+/**
+ * Whether "All files access" exists as a separate grant at [sdkInt]. Before
+ * Android 11 the ordinary storage permission already covers every file.
+ *
+ * Pure — JVM-testable.
+ */
+fun hasAllFilesSetting(sdkInt: Int): Boolean = sdkInt >= 30
+
+/**
+ * Combines the two grants into a [StorageAccess] level.
+ *
+ * [runtimeGranted] is the media/storage runtime permission; [allFilesGranted]
+ * is the Android 11+ "All files access" setting (ignored on older versions).
+ *
+ * Pure — JVM-testable.
+ */
+fun storageAccess(sdkInt: Int, runtimeGranted: Boolean, allFilesGranted: Boolean): StorageAccess = when {
+    hasAllFilesSetting(sdkInt) && allFilesGranted -> StorageAccess.ALL_FILES
+    !hasAllFilesSetting(sdkInt) && runtimeGranted -> StorageAccess.ALL_FILES
+    runtimeGranted -> StorageAccess.MEDIA_ONLY
+    else -> StorageAccess.NONE
+}
+
+/**
+ * Returns the runtime permissions for local search at the given [sdkInt].
  *
  * API 33+ (Android 13): scoped media permissions (READ_MEDIA_IMAGES / VIDEO / AUDIO).
  * API ≤ 32:            READ_EXTERNAL_STORAGE (with maxSdkVersion="32" in the manifest).
  *
- * MANAGE_EXTERNAL_STORAGE is intentionally excluded (violates Play Store policy).
+ * On Android 11+ these only reveal media; "All files access" (see
+ * [allFilesAccessIntent]) is what reveals everything else.
  *
  * Pure — no android.* runtime calls; testable on the JVM.
  */
@@ -30,13 +68,34 @@ fun requiredPermissions(sdkInt: Int): List<String> =
         listOf(PERM_STORAGE)
     }
 
-/**
- * Returns true when all permissions required for local-file search are granted
- * on the current device. Uses [Build.VERSION.SDK_INT] to select the correct set.
- *
- * Requires [Context] — not unit-tested (verified on-device).
- */
-fun hasLocalSearchPermission(context: Context): Boolean =
-    requiredPermissions(Build.VERSION.SDK_INT).all { perm ->
+/** The current [StorageAccess] level on this device. */
+fun currentStorageAccess(context: Context): StorageAccess {
+    val runtime = requiredPermissions(Build.VERSION.SDK_INT).all { perm ->
         ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
     }
+    val allFiles = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager()
+    return storageAccess(Build.VERSION.SDK_INT, runtime, allFiles)
+}
+
+/**
+ * Returns true when local search can see at least media on this device.
+ */
+fun hasLocalSearchPermission(context: Context): Boolean =
+    currentStorageAccess(context) != StorageAccess.NONE
+
+/**
+ * The system screen where the user turns on "All files access" for this app
+ * (Android 11+). Falls back to the list of all apps when the per-app screen
+ * is not available on the device.
+ */
+fun allFilesAccessIntent(context: Context): Intent {
+    val perApp = Intent(
+        Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+        Uri.fromParts("package", context.packageName, null),
+    )
+    return if (perApp.resolveActivity(context.packageManager) != null) {
+        perApp
+    } else {
+        Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
+    }
+}

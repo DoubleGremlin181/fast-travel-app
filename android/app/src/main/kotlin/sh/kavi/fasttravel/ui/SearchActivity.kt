@@ -174,6 +174,7 @@ import sh.kavi.fasttravel.localsearch.formatFileSize
 import sh.kavi.fasttravel.localsearch.formatModifiedDate
 import sh.kavi.fasttravel.localsearch.hasMore
 import sh.kavi.fasttravel.localsearch.index.FileResult
+import sh.kavi.fasttravel.localsearch.index.FileType
 import sh.kavi.fasttravel.ui.appearance.resolveFromPrefs
 import sh.kavi.fasttravel.ui.theme.DividerDark
 import sh.kavi.fasttravel.ui.theme.DividerLight
@@ -1491,6 +1492,42 @@ private fun CommandChip(
 // ── Local Search Results ──────────────────────────────────────────────────────
 
 /**
+ * Opens a folder result in the system Files app.
+ *
+ * There is no public "open this directory" intent, but the built-in documents
+ * provider accepts a document URI for a folder on primary shared storage. On a
+ * device where that does not resolve, the user is told where the folder is.
+ */
+private fun openFolderResult(
+    context: Context,
+    file: FileResult,
+    onRecordOpen: (String) -> Unit,
+) {
+    val primary = android.os.Environment.getExternalStorageDirectory().absolutePath
+    val relative = file.path.removePrefix(primary).trimStart('/')
+    val opened = file.path.startsWith(primary) && try {
+        val uri = android.provider.DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents",
+            "primary:$relative",
+        )
+        context.startActivity(
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, android.provider.DocumentsContract.Document.MIME_TYPE_DIR)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        )
+        true
+    } catch (_: Exception) {
+        false
+    }
+    if (opened) {
+        onRecordOpen(file.id)
+    } else {
+        Toast.makeText(context, "Folder: ${file.path}", Toast.LENGTH_LONG).show()
+    }
+}
+
+/**
  * Opens [file] via [Intent.ACTION_VIEW] using a [FileProvider] content URI so the
  * receiving app gets read permission without us needing MANAGE_EXTERNAL_STORAGE.
  * Catches all failure modes and shows a toast rather than crashing.
@@ -1501,6 +1538,10 @@ private fun openFileResult(
     file: FileResult,
     onRecordOpen: (String) -> Unit,
 ) {
+    if (file.type == FileType.FOLDER) {
+        openFolderResult(context, file, onRecordOpen)
+        return
+    }
     try {
         val f = File(file.path)
         val uri = FileProvider.getUriForFile(
@@ -2098,14 +2139,14 @@ private fun LocalSearchPermissionNeeded(onOpenSettings: () -> Unit) {
         )
         Spacer(modifier = Modifier.height(16.dp))
         Text(
-            text = "Storage permission needed",
+            text = "File access needed",
             style = MaterialTheme.typography.titleMedium,
             color = MaterialTheme.colorScheme.onSurface,
             textAlign = TextAlign.Center,
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Grant media access in Settings → Local Search to search your files.",
+            text = "Allow file access under Settings → Suggestions → Local file search to search your files.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,

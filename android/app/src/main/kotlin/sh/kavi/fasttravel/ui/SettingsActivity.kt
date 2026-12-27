@@ -149,7 +149,10 @@ import sh.kavi.fasttravel.ui.appearance.ResolvedAppearance
 import sh.kavi.fasttravel.ui.appearance.resolveAppearance
 import sh.kavi.fasttravel.ui.appearance.forSettings
 import sh.kavi.fasttravel.ui.appearance.resolveFromPrefs
-import sh.kavi.fasttravel.localsearch.index.hasLocalSearchPermission
+import sh.kavi.fasttravel.localsearch.index.StorageAccess
+import sh.kavi.fasttravel.localsearch.index.allFilesAccessIntent
+import sh.kavi.fasttravel.localsearch.index.currentStorageAccess
+import sh.kavi.fasttravel.localsearch.index.hasAllFilesSetting
 import sh.kavi.fasttravel.localsearch.index.requiredPermissions
 import sh.kavi.fasttravel.localsearch.settings.canEnableLocalSearch
 import sh.kavi.fasttravel.localsearch.settings.configHasSTrigger
@@ -638,21 +641,38 @@ fun SuggestionsScreen(
     var sortDir by remember { mutableStateOf(themePrefs.localSearchSortDir) }
     var sortFieldExpanded by remember { mutableStateOf(false) }
 
-    // Derive permission state; refreshed by the permission launcher callback.
-    var hasPermission by remember { mutableStateOf(hasLocalSearchPermission(context)) }
+    // How much of storage search can see; refreshed when a grant screen returns.
+    var access by remember { mutableStateOf(currentStorageAccess(context)) }
+    val hasPermission = access != StorageAccess.NONE
+
+    // Called after either grant flow: pick up the new level and, if something
+    // was granted, switch the feature on (unless the config already uses 's').
+    fun afterGrant() {
+        val before = access
+        access = currentStorageAccess(context)
+        val gained = access != StorageAccess.NONE && before == StorageAccess.NONE
+        val hasS = config?.let { configHasSTrigger(it) } ?: false
+        if (gained && !hasS) {
+            localSearchEnabled = true
+            themePrefs.localSearchEnabled = true
+        }
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { grants ->
-        val allGranted = grants.values.all { it }
-        hasPermission = allGranted
-        if (allGranted) {
-            // Permission just granted — enable only if the collision guard still passes.
-            val hasS = config?.let { configHasSTrigger(it) } ?: false
-            if (!hasS) {
-                localSearchEnabled = true
-                themePrefs.localSearchEnabled = true
-            }
+    ) { afterGrant() }
+
+    // "All files access" is a switch on a system settings screen, not a dialog;
+    // it reports no result, so the level is simply re-read on return.
+    val allFilesLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { afterGrant() }
+
+    fun requestAllFiles() {
+        if (hasAllFilesSetting(Build.VERSION.SDK_INT)) {
+            allFilesLauncher.launch(allFilesAccessIntent(context))
+        } else {
+            permissionLauncher.launch(requiredPermissions(Build.VERSION.SDK_INT).toTypedArray())
         }
     }
 
@@ -674,9 +694,7 @@ fun SuggestionsScreen(
         if (configHasS) return  // Collision — never allow enabling.
         if (wantOn) {
             if (!hasPermission) {
-                permissionLauncher.launch(
-                    requiredPermissions(Build.VERSION.SDK_INT).toTypedArray()
-                )
+                requestAllFiles()
             } else {
                 localSearchEnabled = true
                 themePrefs.localSearchEnabled = true
@@ -715,15 +733,15 @@ fun SuggestionsScreen(
             Spacer(modifier = Modifier.height(16.dp))
 
             // ── Local file search ─────────────────────────────────────────────
-            SettingsCategoryHeader(title = "Local media search")
+            SettingsCategoryHeader(title = "Local file search")
             SettingsCard {
                 // Explainer
                 ListItem(
                     headlineContent = {
                         Text(
-                            "Search photos, videos and audio on this device with the 's' keyword. " +
-                                "Android only lets apps see other apps' documents (PDFs, downloads) " +
-                                "through a file picker, so those are not included yet.",
+                            "Search files on this device with the 's' keyword. " +
+                                "With all files access it finds documents, downloads, media and folders; " +
+                                "with media access only, just photos, videos and audio. Nothing leaves the device.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -740,7 +758,7 @@ fun SuggestionsScreen(
                 ListItem(
                     headlineContent = {
                         Text(
-                            text = "Enable local media search",
+                            text = "Enable local file search",
                             style = MaterialTheme.typography.bodyLarge,
                             color = if (!configHasS) MaterialTheme.colorScheme.onSurface
                                     else MaterialTheme.colorScheme.onSurfaceVariant,
@@ -748,7 +766,7 @@ fun SuggestionsScreen(
                     },
                     supportingContent = {
                         Text(
-                            text = "Search this device's photos, videos and audio with the 's' keyword.",
+                            text = "Search this device's files with the 's' keyword.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -773,51 +791,61 @@ fun SuggestionsScreen(
                     modifier = Modifier.padding(horizontal = 16.dp),
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
                 )
-                if (!hasPermission && !configHasS) {
+                if (!configHasS) {
+                    val (title, detail) = when (access) {
+                        StorageAccess.ALL_FILES ->
+                            "All files access granted" to "Documents, downloads, media and folders are searched."
+                        StorageAccess.MEDIA_ONLY ->
+                            "Media only" to "Only photos, videos and audio are searched. Allow all files to find documents, downloads and folders too."
+                        StorageAccess.NONE ->
+                            "Permission needed" to "Allow all files to search documents, downloads, media and folders — or media only for just photos, videos and audio."
+                    }
                     ListItem(
                         headlineContent = {
                             Text(
-                                text = "Permission needed",
+                                text = title,
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         },
                         supportingContent = {
-                            Text(
-                                text = "Access to photos, videos and audio is needed to search them.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
+                            Column {
+                                Text(
+                                    text = detail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (access != StorageAccess.ALL_FILES) {
+                                    Spacer(Modifier.height(8.dp))
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Button(
+                                            onClick = { requestAllFiles() },
+                                            shape = RoundedCornerShape(8.dp),
+                                        ) { Text("Allow all files") }
+                                        if (access == StorageAccess.NONE && hasAllFilesSetting(Build.VERSION.SDK_INT)) {
+                                            OutlinedButton(
+                                                onClick = {
+                                                    permissionLauncher.launch(
+                                                        requiredPermissions(Build.VERSION.SDK_INT).toTypedArray()
+                                                    )
+                                                },
+                                                shape = RoundedCornerShape(8.dp),
+                                            ) { Text("Media only") }
+                                        }
+                                    }
+                                }
+                            }
                         },
-                        trailingContent = {
-                            OutlinedButton(
-                                onClick = {
-                                    permissionLauncher.launch(
-                                        requiredPermissions(Build.VERSION.SDK_INT).toTypedArray()
-                                    )
-                                },
-                                shape = RoundedCornerShape(8.dp),
-                            ) { Text("Grant") }
-                        },
-                        colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                    )
-                } else if (hasPermission && !configHasS) {
-                    ListItem(
-                        headlineContent = {
-                            Text(
-                                text = "Media access granted",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        },
-                        leadingContent = {
-                            Icon(
-                                imageVector = Icons.Default.Check,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
+                        leadingContent = if (access == StorageAccess.ALL_FILES) {
+                            {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
+                        } else null,
                         colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                     )
                 }

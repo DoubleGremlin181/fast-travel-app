@@ -1,6 +1,7 @@
 package sh.kavi.fasttravel.localsearch.index
 
 import android.content.ContentResolver
+import java.io.File
 import android.os.Build
 import android.provider.MediaStore
 import sh.kavi.fasttravel.localsearch.query.Node
@@ -195,16 +196,21 @@ class MediaStoreSearcher(private val contentResolver: ContentResolver) {
                     val modifiedAt = cursor.getLong(idxModified) * 1_000L
                     val createdAt  = cursor.getLong(idxAdded)    * 1_000L
 
+                    // MediaStore lists folders as rows with no MIME type. They
+                    // only show up with all-files access; confirm on disk rather
+                    // than guess from the missing extension.
+                    val isFolder = mime.isEmpty() && File(path).isDirectory
+
                     candidates.add(
                         FileResult(
                             id         = path,
                             name       = name,
                             path       = path,
                             dir        = dir,
-                            ext        = ext,
+                            ext        = if (isFolder) "" else ext,
                             mime       = mime,
-                            type       = classifyType(ext),
-                            size       = size,
+                            type       = if (isFolder) FileType.FOLDER else classifyType(ext),
+                            size       = if (isFolder) 0L else size,
                             createdAt  = createdAt,
                             modifiedAt = modifiedAt,
                         )
