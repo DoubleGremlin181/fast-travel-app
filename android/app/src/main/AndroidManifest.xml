@@ -13,6 +13,16 @@
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <!--
+        Local file search: "All files access" (Android 11+). The media permissions
+        above only reveal photos, videos and audio; this is what lets search find
+        documents, downloads and folders. Granted by the user on a system screen,
+        never requested silently. Google Play restricts this permission and may
+        reject it at review.
+    -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
 
     <!--
         Required on Android 11+ for queryIntentActivities(ACTION_MAIN/LAUNCHER)

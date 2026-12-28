@@ -72,9 +72,7 @@ Every release also ships installable artifacts on the
 
 - **Android** — download `app-release.apk` and install it (you'll need to allow
   installs from your browser/file manager in Android settings). This is a signed,
-  ready-to-run build. Unlike the Google Play version it can be given access to all
-  files for [local file search](#local-file-search). If the Play version is installed,
-  uninstall it first: the two are signed differently.
+  ready-to-run build.
 - **Firefox** — `firefox-extension.zip` is **unsigned**; release Firefox only installs
   signed add-ons, so use the Firefox Add-ons listing. (Developer/Nightly builds can
   load it as a temporary add-on.)
@@ -104,14 +102,7 @@ Off by default. Once enabled, typing `s <query>` on the new tab page (or in the 
 
   The companion starts when you log in, listens only on `127.0.0.1`, goes online only when you ask it to update, and answers only browsers you paired with a code. On Windows and most Linux desktops it has a tray icon. Debian/Ubuntu users can install the `.deb` from the companion release instead. It opens files you pick with their default app, and shows programs and scripts in their folder rather than running them. `fast-travel-companion --uninstall` removes it.
 
-- **Android** — built in, no companion. Turn it on under **Settings → Suggestions → Local file search**. What it can find depends on where you got the app:
-
-  | Build | Finds |
-  |---|---|
-  | Google Play | Photos, videos and audio |
-  | APK from [GitHub Releases](https://github.com/DoubleGremlin181/fast-travel-app/releases/latest) | Everything in shared storage — documents, downloads, media and folders — once you allow **All files access** |
-
-  Google Play does not allow the all-files permission for this purpose, so only the GitHub build can ask for it.
+- **Android** — built in, no companion. Turn it on under **Settings → Suggestions → Local file search** and allow **All files access** to search documents, downloads, media and folders (or choose media only for just photos, videos and audio).
 
 Local search works on the new tab page, not from the address bar.
 
@@ -176,7 +167,7 @@ npm run test:e2e       # End-to-end tests (requires Chrome)
 
 ```bash
 cd android
-./gradlew assembleFullDebug   # Debug APK (GitHub flavor; assemblePlayDebug for the Play flavor)
+./gradlew assembleDebug   # Debug APK
 ./gradlew test            # Unit tests
 ./gradlew connectedAndroidTest   # Instrumented tests (requires device/emulator)
 ```

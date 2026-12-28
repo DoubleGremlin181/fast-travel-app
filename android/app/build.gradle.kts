@@ -33,32 +33,6 @@ android {
         }
     }
 
-    // Two builds of the same app, differing only in how much of storage local
-    // file search may ask for:
-    //   play — what goes to Google Play. No "All files access": Play does not
-    //          accept MANAGE_EXTERNAL_STORAGE for this use.
-    //   full — the APK attached to GitHub Releases. Declares it (see
-    //          src/full/AndroidManifest.xml), so search can cover documents,
-    //          downloads and folders as well as media.
-    flavorDimensions += "distribution"
-    productFlavors {
-        create("play") {
-            dimension = "distribution"
-            buildConfigField("boolean", "ALL_FILES_ACCESS", "false")
-        }
-        create("full") {
-            dimension = "distribution"
-            buildConfigField("boolean", "ALL_FILES_ACCESS", "true")
-        }
-    }
-
-    // Only the play flavor is ever uploaded to Google Play.
-    playConfigs {
-        register("full") {
-            enabled.set(false)
-        }
-    }
-
     buildTypes {
         release {
             val releaseSigning = signingConfigs.findByName("release")

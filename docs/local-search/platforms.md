@@ -9,10 +9,10 @@ the index underneath, and therefore what can be found and how completely.
 |---|---|---|---|---|
 | How it runs | Companion + extension | Companion + extension | Companion + extension | Built into the app |
 | Default index | Everything if its `es` tool is installed, else Windows Search | Spotlight | KDE Baloo, else GNOME Tracker, else plocate | MediaStore |
-| Needs setup | Install companion, pair | Install companion, pair | Install companion, pair; plocate if no desktop index | Allow media access; or all files access in the GitHub build |
-| What is covered | Windows Search: indexed locations (user folders by default). Everything: all local drives | Everything Spotlight indexes (not excluded folders, not most system files) | Baloo/Tracker: your home. plocate: the whole filesystem as of the last `updatedb` (usually daily) | Shared storage: photos, videos and audio; everything with all files access (GitHub build only) |
-| Documents (PDF, Office) | Yes | Yes | Yes | GitHub build with all files access — see [Android](#android) |
-| Folders as results | Yes | Yes | Yes | GitHub build with all files access |
+| Needs setup | Install companion, pair | Install companion, pair | Install companion, pair; plocate if no desktop index | Allow all files access (or media only) |
+| What is covered | Windows Search: indexed locations (user folders by default). Everything: all local drives | Everything Spotlight indexes (not excluded folders, not most system files) | Baloo/Tracker: your home. plocate: the whole filesystem as of the last `updatedb` (usually daily) | Shared storage: everything with all files access; photos, videos and audio with media access only |
+| Documents (PDF, Office) | Yes | Yes | Yes | With all files access — see [Android](#android) |
+| Folders as results | Yes | Yes | Yes | With all files access |
 | Searches as you type | Yes | Yes | Yes | Yes |
 | Tray icon | Yes | No (setup page only) | Yes, where the desktop has a tray | n/a |
 | Choose the index in settings | Yes | Only one index | Yes | Only one index |
@@ -129,24 +129,18 @@ once, and why results in hidden and dependency folders are ranked down.
 ## Android
 
 - Uses `MediaStore.Files`, the system's own index of shared storage.
-- **The app ships as two builds** that differ only here:
+- **Two access levels**, chosen under Settings → Suggestions → Local file search:
 
-  | Build | Where | Local search finds |
+  | Level | Finds | Permission |
   |---|---|---|
-  | `play` | Google Play | Photos, videos, audio |
-  | `full` | APK on GitHub Releases | The same, or — with **All files access** — documents, downloads, media and folders: everything in shared storage |
+  | All files | Documents, downloads, media and folders — everything in shared storage | "All files access" (`MANAGE_EXTERNAL_STORAGE`), switched on by you on a system settings screen (Android 11+) |
+  | Media only | Photos, videos, audio | `READ_MEDIA_*` (Android 13+) or `READ_EXTERNAL_STORAGE` |
 
-  Google Play does not accept the all-files permission
-  (`MANAGE_EXTERNAL_STORAGE`) for this purpose, so only the `full` build
-  declares it. There you switch it on yourself on a system settings screen
-  (Android 11+), or choose media only.
-- Media access uses `READ_MEDIA_*` (Android 13+) or `READ_EXTERNAL_STORAGE`.
-  On Android 10 and earlier that storage permission already covers every file,
-  in both builds.
-- The two builds have the same app id. Play re-signs what it distributes, so
-  moving between a Play install and the GitHub APK means uninstalling first.
+  On Android 10 and earlier the ordinary storage permission already covers every file.
+- Google Play restricts "All files access"; whether it accepts this use is
+  decided at review.
 - Other apps' private data (`Android/data`, app-internal storage) is never
-  visible, in either build.
+  visible, with either level.
 - Search runs as you type, after a short pause.
 - Files open through a `FileProvider` content URI with the system chooser;
   folders open in the system Files app.
