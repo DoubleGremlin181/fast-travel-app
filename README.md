@@ -33,6 +33,7 @@ Every command is yours to configure — change the triggers, point them anywhere
 - **Groups & themes** — organize and personalize your command set, with light/dark modes and multiple styles.
 - **Browser extension** — a fast, focused new tab page plus address-bar integration.
 - **Android app** — a home-screen widget and the ability to launch installed apps straight from search.
+- **Local file search** — `s <query>` finds files on your own device: through an optional companion app on Windows, macOS and Linux, and natively on Android ([details](#local-file-search)).
 - **Private by design** — no servers, no accounts, no ads, no tracking. Your settings stay on your device.
 
 ## Install
@@ -75,6 +76,37 @@ Every release also ships installable artifacts on the
 - **Firefox** — `firefox-extension.zip` is **unsigned**; release Firefox only installs
   signed add-ons, so use the Firefox Add-ons listing. (Developer/Nightly builds can
   load it as a temporary add-on.)
+
+## Local file search
+
+Off by default. Once enabled, typing `s <query>` on the new tab page (or in the Android app) shows matching files in a results view with sorting, type/date filters, list and grid layouts, and keyboard navigation.
+
+- **Desktop browsers** — a browser extension cannot read your disk, so search is served by the **Fast Travel Companion**, a small program you run on your computer. It reuses the index your OS already maintains rather than building its own:
+
+  | OS | Index used |
+  |---|---|
+  | Windows | [Everything](https://www.voidtools.com/) if its `es` command-line tool is installed, otherwise Windows Search |
+  | macOS | Spotlight |
+  | Linux | KDE Baloo, GNOME Tracker, or `plocate` |
+
+  Install it with one line, then enter the code it shows under the extension's **Settings → Local Search**:
+
+  ```sh
+  # macOS / Linux
+  curl -fsSL https://raw.githubusercontent.com/DoubleGremlin181/fast-travel-app/main/companion/install.sh | bash
+  ```
+  ```powershell
+  # Windows (PowerShell)
+  irm https://raw.githubusercontent.com/DoubleGremlin181/fast-travel-app/main/companion/install.ps1 | iex
+  ```
+
+  The companion starts when you log in, listens only on `127.0.0.1`, goes online only when you ask it to update, and answers only browsers you paired with a code. On Windows and most Linux desktops it has a tray icon. Debian/Ubuntu users can install the `.deb` from the companion release instead. It opens files you pick with their default app, and shows programs and scripts in their folder rather than running them. `fast-travel-companion --uninstall` removes it.
+
+- **Android** — built in, no companion. Turn it on under **Settings → Suggestions → Local file search** and allow **All files access** to search documents, downloads, media and folders (or choose media only for just photos, videos and audio).
+
+Local search works on the new tab page, not from the address bar.
+
+More: [how it works](docs/local-search/README.md) · [platform comparison](docs/local-search/platforms.md) · [security model](docs/local-search/security.md) · [companion guide](docs/local-search/companion.md).
 
 ## v1 vs v2
 
@@ -120,6 +152,7 @@ it's installed (YouTube, Wikipedia, Maps), falling back to the browser otherwise
 ### Prerequisites
 - Node.js 22+
 - JDK 17+
+- Go 1.23+ (companion only)
 - Android SDK (API 36)
 
 ### Extension
@@ -140,6 +173,14 @@ cd android
 ./gradlew assembleDebug   # Debug APK
 ./gradlew test            # Unit tests
 ./gradlew connectedAndroidTest   # Instrumented tests (requires device/emulator)
+```
+
+### Companion
+
+```bash
+cd companion
+go test ./...          # Unit tests
+scripts/build.sh       # Cross-compile all targets → companion/dist/
 ```
 
 ### Config validation

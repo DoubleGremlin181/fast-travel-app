@@ -1,6 +1,7 @@
 package sh.kavi.fasttravel.data
 
 import android.content.SharedPreferences
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -43,6 +44,161 @@ class ThemePreferencesTest {
 
         prefs.installedAppsEnabled = true
         assertTrue(prefs.installedAppsEnabled)
+    }
+
+    // ── localSearchEnabled ────────────────────────────────────────────────────
+
+    @Test
+    fun `localSearchEnabled defaults to false`() {
+        // Must start OFF so no user gains an unrequested s-intercept on upgrade.
+        assertFalse(newPrefs().localSearchEnabled)
+    }
+
+    @Test
+    fun `localSearchEnabled persists when toggled`() {
+        val prefs = newPrefs()
+        prefs.localSearchEnabled = true
+        assertTrue(prefs.localSearchEnabled)
+        prefs.localSearchEnabled = false
+        assertFalse(prefs.localSearchEnabled)
+    }
+
+    // ── localSearchQueryMode ──────────────────────────────────────────────────
+
+    @Test
+    fun `localSearchQueryMode defaults to simple`() {
+        assertEquals("simple", newPrefs().localSearchQueryMode)
+    }
+
+    @Test
+    fun `localSearchQueryMode persists custom value`() {
+        val prefs = newPrefs()
+        prefs.localSearchQueryMode = "wildcard"
+        assertEquals("wildcard", prefs.localSearchQueryMode)
+    }
+
+    // ── localSearchSortField / localSearchSortDir ─────────────────────────────
+
+    @Test
+    fun `localSearchSortField defaults to empty string (relevance)`() {
+        assertEquals("", newPrefs().localSearchSortField)
+    }
+
+    @Test
+    fun `localSearchSortDir defaults to empty string (desc)`() {
+        assertEquals("", newPrefs().localSearchSortDir)
+    }
+
+    @Test
+    fun `localSearchSortField and SortDir persist custom values`() {
+        val prefs = newPrefs()
+        prefs.localSearchSortField = "name"
+        prefs.localSearchSortDir = "asc"
+        assertEquals("name", prefs.localSearchSortField)
+        assertEquals("asc", prefs.localSearchSortDir)
+    }
+
+    // ── localSearchView ──────────────────────────────────────────────────────
+
+    @Test
+    fun `localSearchView defaults to list`() {
+        assertEquals("list", newPrefs().localSearchView)
+    }
+
+    @Test
+    fun `localSearchView persists grid`() {
+        val prefs = newPrefs()
+        prefs.localSearchView = "grid"
+        assertEquals("grid", prefs.localSearchView)
+    }
+
+    @Test
+    fun `localSearchView round-trips back to list`() {
+        val prefs = newPrefs()
+        prefs.localSearchView = "grid"
+        prefs.localSearchView = "list"
+        assertEquals("list", prefs.localSearchView)
+    }
+
+    // ── localSearchFilterTypes ───────────────────────────────────────────────
+
+    @Test
+    fun `localSearchFilterTypes defaults to empty list`() {
+        assertTrue(newPrefs().localSearchFilterTypes.isEmpty())
+    }
+
+    @Test
+    fun `localSearchFilterTypes persists a list of type strings`() {
+        val prefs = newPrefs()
+        prefs.localSearchFilterTypes = listOf("image", "video")
+        assertEquals(listOf("image", "video"), prefs.localSearchFilterTypes)
+    }
+
+    @Test
+    fun `localSearchFilterTypes persists empty list after clear`() {
+        val prefs = newPrefs()
+        prefs.localSearchFilterTypes = listOf("image")
+        prefs.localSearchFilterTypes = emptyList()
+        assertTrue(prefs.localSearchFilterTypes.isEmpty())
+    }
+
+    // ── localSearchFilterDatePreset ──────────────────────────────────────────
+
+    @Test
+    fun `localSearchFilterDatePreset defaults to any`() {
+        assertEquals("any", newPrefs().localSearchFilterDatePreset)
+    }
+
+    @Test
+    fun `localSearchFilterDatePreset persists week`() {
+        val prefs = newPrefs()
+        prefs.localSearchFilterDatePreset = "week"
+        assertEquals("week", prefs.localSearchFilterDatePreset)
+    }
+
+    @Test
+    fun `localSearchFilterDatePreset persists month and year`() {
+        val prefs = newPrefs()
+        prefs.localSearchFilterDatePreset = "month"
+        assertEquals("month", prefs.localSearchFilterDatePreset)
+        prefs.localSearchFilterDatePreset = "year"
+        assertEquals("year", prefs.localSearchFilterDatePreset)
+    }
+
+    // ── localSearchFilterPathPrefix ──────────────────────────────────────────
+
+    @Test
+    fun `localSearchFilterPathPrefix defaults to empty string`() {
+        assertEquals("", newPrefs().localSearchFilterPathPrefix)
+    }
+
+    @Test
+    fun `localSearchFilterPathPrefix persists a path`() {
+        val prefs = newPrefs()
+        prefs.localSearchFilterPathPrefix = "/sdcard/Music"
+        assertEquals("/sdcard/Music", prefs.localSearchFilterPathPrefix)
+    }
+
+    // ── localSearchFilterTitleOnly ───────────────────────────────────────────
+
+    @Test
+    fun `localSearchFilterTitleOnly defaults to false`() {
+        assertFalse(newPrefs().localSearchFilterTitleOnly)
+    }
+
+    @Test
+    fun `localSearchFilterTitleOnly persists true`() {
+        val prefs = newPrefs()
+        prefs.localSearchFilterTitleOnly = true
+        assertTrue(prefs.localSearchFilterTitleOnly)
+    }
+
+    @Test
+    fun `localSearchFilterTitleOnly round-trips false`() {
+        val prefs = newPrefs()
+        prefs.localSearchFilterTitleOnly = true
+        prefs.localSearchFilterTitleOnly = false
+        assertFalse(prefs.localSearchFilterTitleOnly)
     }
 }
 

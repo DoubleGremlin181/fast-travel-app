@@ -5,7 +5,7 @@ permalink: /privacy-policy/
 
 # Privacy Policy — Fast Travel
 
-_Last updated: 14 May 2026_
+_Last updated: 27 December 2026_
 
 Fast Travel is a command-based search tool available as a browser extension (Chrome,
 Firefox) and a native Android app. This policy explains what data the app handles and,
@@ -30,6 +30,9 @@ never leaves your device except as described in "Network requests" below.
 - **A cached copy of your remote config** — if you set a config URL, the most recent
   fetched copy is cached locally so the app works offline.
 - **Auto-ignore list** — locally-computed entries used to refine command matching.
+- **Local file search settings** — only if you turn the optional local file search on:
+  your search preferences, the pairing token for the desktop companion, and a short list
+  of files you recently opened from search results (used to rank them higher).
 
 You can clear all of this at any time by removing the extension / app, or via the
 in-app settings.
@@ -69,8 +72,43 @@ The extension requests these permissions purely to provide its core functionalit
   search sentinel URL to the right destination. Host access is used only for this
   redirect; the extension does not read page content.
 
+- **`http://127.0.0.1/*`** — talk to the optional Fast Travel Companion running on your
+  own computer for local file search. Nothing is sent to it unless you enable and pair
+  local file search.
+
+## Local file search
+
+Local file search is optional and off by default. File names and paths are read only to
+show you results and **never leave your device**:
+
+- On desktop, the extension sends your query to the Fast Travel Companion over the
+  loopback address (`127.0.0.1`). The companion is a separate program you install. It:
+  - queries your operating system's existing file index (and, if you tick "Contents",
+    that index's record of file text);
+  - answers only browsers you paired with a code shown on its own setup page;
+  - opens a file with its default app when you pick it in the results — programs and
+    scripts are shown in their folder instead of being run;
+  - adds itself to your login startup, and keeps its pairings, settings and a small
+    log (no queries or file names) in its own folder in your user profile;
+  - connects to the internet only when you ask it to check for or install an update
+    (it then contacts GitHub); searching never does.
+
+  While the Local Search settings screen is open with a connected companion, the
+  extension asks GitHub's public API, at most once a day, for the newest companion
+  version so it can show an update note. No query or file information is included.
+
+  `fast-travel-companion --uninstall` removes the startup entry and that folder.
+- On Android, the app queries the system media index directly.
+
 ## Android permissions
 
+- **All files access** (`MANAGE_EXTERNAL_STORAGE`) — optional, and only if you turn it
+  on yourself on Android's settings screen for local file search. It lets the app find
+  documents, downloads, media and folders in shared storage. File names are used only
+  to show you results and are never uploaded.
+- **Photo, video and audio access** (`READ_MEDIA_*`, or `READ_EXTERNAL_STORAGE` on
+  Android 12 and earlier) — the narrower alternative for local file search, covering
+  only those media files. They are never uploaded.
 - **Internet / network state** — fetch your config URL and search suggestions, as
   described above.
 - **Installed-app query** (`queries`) — on Android 11+ the app reads the list of

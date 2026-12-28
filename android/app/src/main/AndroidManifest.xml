@@ -1,8 +1,28 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
+    <!-- Local file search: media permissions (Android 13+, API 33) -->
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <!-- Local file search: legacy storage permission (API ≤ 32) -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <!--
+        Local file search: "All files access" (Android 11+). The media permissions
+        above only reveal photos, videos and audio; this is what lets search find
+        documents, downloads and folders. Granted by the user on a system screen,
+        never requested silently. Google Play restricts this permission and may
+        reject it at review.
+    -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
 
     <!--
         Required on Android 11+ for queryIntentActivities(ACTION_MAIN/LAUNCHER)
@@ -97,6 +117,21 @@
             android:name=".ui.SettingsActivity"
             android:exported="false"
             android:theme="@style/Theme.FastTravel" />
+
+        <!--
+            FileProvider for opening local files (local-search results).
+            Other apps cannot read file:// paths, so results are handed over as content URIs;
+            FLAG_GRANT_READ_URI_PERMISSION is set per-intent at open time.
+        -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.provider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_provider_paths" />
+        </provider>
 
         <!-- Search widget -->
         <receiver

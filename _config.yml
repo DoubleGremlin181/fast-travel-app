@@ -12,6 +12,7 @@ description: Supercharge your search bar.
 
 exclude:
   - android/
+  - companion/
   - extension/
   - shared/
   - tools/

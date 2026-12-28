@@ -13,6 +13,14 @@ import type {
   Command,
   Group,
 } from "../core/types.js";
+import { getLocalSearchPrefs } from "../core/local-search-store.js";
+import type { LocalSearchPrefs } from "../core/local-search-store.js";
+import {
+  shouldInterceptLocalSearch,
+  openLocalSearch,
+  initLocalSearch,
+  isLocalSearchOpen,
+} from "./local-search-results.js";
 import type { Suggestion } from "../core/suggestions.js";
 import {
   LATEST_RELEASE_KEY,
@@ -112,6 +120,7 @@ function findResolvedByTrigger(cfg: FastTravelConfig, trigger: string): Resolved
 
 // State
 let config: FastTravelConfig | null = null;
+let localSearchPrefs: LocalSearchPrefs | null = null;
 // Recent usage history, fetched once at load and used to frecency-rank the
 // empty-input quick chips.
 let topChipHistory: HistoryEntry[] = [];
@@ -239,6 +248,8 @@ async function init(): Promise<void> {
     subscribeSuggestionsPrefs((p) => {
       suggestionsPrefs = p;
     });
+    localSearchPrefs = await getLocalSearchPrefs();
+    initLocalSearch();
 
     // Omnibox search-provider path: ?q=<query> → resolve + navigate immediately.
     // The presence of ?q= proves Fast Travel is the active default search engine.
@@ -326,17 +337,45 @@ function focusSearchInput(): void {
     // and clearing currentTypo before the typo handler ever sees the key, which
     // is why the typo shortcuts appeared dead.
     if (currentTypo) return;
-    if (e.target === searchInput) return;
+    // Don't hijack keystrokes when ANY text field is focused — including the
+    // local-search results input (#ls-input). Previously this only exempted the
+    // main search box, so typing in the results input was stolen back to here.
+    const tgt = e.target as HTMLElement | null;
+    if (tgt && (tgt.tagName === "INPUT" || tgt.tagName === "TEXTAREA" || tgt.isContentEditable)) return;
     if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (e.key.length !== 1) return;
+    // Local-search results view is open: the launcher box is hidden, so never
+    // type into it. Leave keys alone on controls that use them (Space/Enter on
+    // buttons and chips, type-ahead on <select>), and send stray typing to the
+    // results input instead.
+    if (isLocalSearchOpen()) {
+      if (tgt && tgt.tagName === "SELECT") return;
+      // Space activates a focused button or chip; any other character typed
+      // there is meant for the query.
+      if (tgt && (tgt.tagName === "BUTTON" || tgt.tagName === "A") && e.key === " ") return;
+      const lsInput = document.getElementById("ls-input") as HTMLInputElement | null;
+      if (!lsInput) return;
+      e.preventDefault();
+      typeInto(lsInput, e.key);
+      return;
+    }
     e.preventDefault();
-    searchInput.focus({ preventScroll: true });
-    const start = searchInput.selectionStart ?? searchInput.value.length;
-    const end = searchInput.selectionEnd ?? searchInput.value.length;
-    searchInput.value = searchInput.value.slice(0, start) + e.key + searchInput.value.slice(end);
-    searchInput.selectionStart = searchInput.selectionEnd = start + 1;
-    searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+    typeInto(searchInput, e.key);
   });
+}
+
+/** Focus `input` and insert `text` at its caret, as if it had been typed there. */
+function typeInto(input: HTMLInputElement, text: string): void {
+  // Coming from elsewhere on the page, continue at the end of the text: a
+  // selection left behind in an unfocused box is invisible, and replacing it
+  // would silently discard the query.
+  const wasFocused = document.activeElement === input;
+  input.focus({ preventScroll: true });
+  const start = wasFocused ? (input.selectionStart ?? input.value.length) : input.value.length;
+  const end = wasFocused ? (input.selectionEnd ?? input.value.length) : input.value.length;
+  input.value = input.value.slice(0, start) + text + input.value.slice(end);
+  input.selectionStart = input.selectionEnd = start + text.length;
+  input.dispatchEvent(new Event("input", { bubbles: true }));
 }
 
 // Start grabbing focus immediately — before init() awaits config/storage, which
@@ -398,6 +437,17 @@ function handleSearch(): void {
   if (!config) return;
   const query = searchInput.value.trim();
   if (!query) return;
+
+  // Local-search intercept: `s <query>` when enabled + paired + config has no `s` trigger.
+  // Returns { intercept: false } for all other input — strict no-op guard.
+  if (localSearchPrefs) {
+    const intercept = shouldInterceptLocalSearch(query, localSearchPrefs, config);
+    if (intercept.intercept) {
+      hideSuggestions();
+      void openLocalSearch(intercept.query);
+      return;
+    }
+  }
 
   const result = parseCommand({
     rawQuery: query,
@@ -630,6 +680,15 @@ async function showHistory(): Promise<void> {
   renderSuggestions(items, true);
 }
 
+// Synthetic command used to surface the local-search `s` entry in the
+// suggestions dropdown (`s` is a submit-intercept, not a real config command).
+const LOCAL_SEARCH_SUGGESTION_CMD = {
+  id: "__local-search__",
+  name: "Search files on this computer",
+  triggers: ["s"],
+  type: "standard",
+} as unknown as Command;
+
 function showSuggestions(query: string): void {
   updateLeadingIcon(query);
   if (suggestionTimer) {
@@ -651,6 +710,23 @@ function showSuggestions(query: string): void {
   const commandItems: SuggestionItem[] = [];
 
   if (parts.length === 1) {
+    // Surface the local-search `s` command (a submit-intercept, not a config
+    // command) so typing `s` shows it in the dropdown like any other command.
+    if (
+      localSearchPrefs?.enabled &&
+      localSearchPrefs.token &&
+      !triggerMap.has("s") &&
+      "s".startsWith(partial)
+    ) {
+      commandItems.push({
+        text: "s ",
+        display: "s — Search files on this computer",
+        kind: "command",
+        command: LOCAL_SEARCH_SUGGESTION_CMD,
+        matchedTrigger: "s",
+        groupColor: "#34a853",
+      });
+    }
     for (const [trigger, cmd] of triggerMap) {
       if (cmd.type === "prefix") continue;
       if (trigger.startsWith(partial) && trigger !== partial) {
